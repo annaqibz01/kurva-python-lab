@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kurva-core"
+version = "0.1.0"
+description = "Canonical color-space preprocessing, 11-channel fp16 perception schema, geometry, and evaluation harness for Kurva v3.1."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "scipy>=1.12",
+    "numba>=0.59",
+    "pydantic>=2.6",
+    "safetensors>=0.4",
+    "resvg-py>=0.4",
+    "pillow>=10.0",
+    "colour-science>=0.4.4",
+]
+
+[project.optional-dependencies]
+onnx = ["onnxruntime>=1.18"]
+dev = ["pytest>=8.0", "ruff>=0.4"]
+
+[tool.setuptools.packages.find]
+include = ["kurva_core*", "kurva_eval*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
