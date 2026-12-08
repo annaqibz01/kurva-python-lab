@@ -1,16 +1,58 @@
-"""Exact Shewchuk geometric predicates backed by the native Rust `kurva_robust` module."""
+"""Exact Shewchuk geometric predicates with native Rust primary and Decimal fallback."""
 
 from __future__ import annotations
+
+from decimal import Decimal, localcontext
 
 from kurva_core.fields.schema import SUBPIXEL_GRID_SCALE
 
 try:
     import kurva_robust as _rust_robust
-except ImportError as exc:  # pragma: no cover - surfaced clearly if extension is not built
-    raise ImportError(
-        "Native extension `kurva_robust` is not built. "
-        "Run `maturin develop --release -m rust_robust/Cargo.toml`."
-    ) from exc
+
+    HAS_RUST_ROBUST: bool = True
+except ImportError:  # pragma: no cover - used in source-only Colab smoke installs
+    _rust_robust = None
+    HAS_RUST_ROBUST = False
+
+
+def _dec(value: float) -> Decimal:
+    return Decimal.from_float(float(value))
+
+
+def _orient2d_decimal(
+    ax: float, ay: float, bx: float, by: float, cx: float, cy: float
+) -> float:
+    with localcontext() as ctx:
+        ctx.prec = 80
+        adx = _dec(ax) - _dec(cx)
+        ady = _dec(ay) - _dec(cy)
+        bdx = _dec(bx) - _dec(cx)
+        bdy = _dec(by) - _dec(cy)
+        return float(adx * bdy - ady * bdx)
+
+
+def _incircle_decimal(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    cx: float,
+    cy: float,
+    dx: float,
+    dy: float,
+) -> float:
+    with localcontext() as ctx:
+        ctx.prec = 100
+        adx, ady = _dec(ax) - _dec(dx), _dec(ay) - _dec(dy)
+        bdx, bdy = _dec(bx) - _dec(dx), _dec(by) - _dec(dy)
+        cdx, cdy = _dec(cx) - _dec(dx), _dec(cy) - _dec(dy)
+        abdet = adx * bdy - bdx * ady
+        bcdet = bdx * cdy - cdx * bdy
+        cadet = cdx * ady - adx * cdy
+        alift = adx * adx + ady * ady
+        blift = bdx * bdx + bdy * bdy
+        clift = cdx * cdx + cdy * cdy
+        return float(alift * bcdet + blift * cadet + clift * abdet)
 
 
 def snap_coord(value: float, scale: int = SUBPIXEL_GRID_SCALE) -> float:
@@ -24,15 +66,12 @@ def snap_point(x: float, y: float, scale: int = SUBPIXEL_GRID_SCALE) -> tuple[fl
 
 
 def orient2d(
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-    cx: float,
-    cy: float,
+    ax: float, ay: float, bx: float, by: float, cx: float, cy: float
 ) -> float:
-    """Evaluate exact Shewchuk 2D orientation predicate via Rust `robust`."""
-    return float(_rust_robust.orient2d(ax, ay, bx, by, cx, cy))
+    """Evaluate exact 2D orientation predicate via Rust `robust` or Decimal fallback."""
+    if HAS_RUST_ROBUST and _rust_robust is not None:
+        return float(_rust_robust.orient2d(ax, ay, bx, by, cx, cy))
+    return _orient2d_decimal(ax, ay, bx, by, cx, cy)
 
 
 def incircle(
@@ -45,8 +84,10 @@ def incircle(
     dx: float,
     dy: float,
 ) -> float:
-    """Evaluate exact Shewchuk 2D incircle predicate via Rust `robust`."""
-    return float(_rust_robust.incircle(ax, ay, bx, by, cx, cy, dx, dy))
+    """Evaluate exact 2D incircle predicate via Rust `robust` or Decimal fallback."""
+    if HAS_RUST_ROBUST and _rust_robust is not None:
+        return float(_rust_robust.incircle(ax, ay, bx, by, cx, cy, dx, dy))
+    return _incircle_decimal(ax, ay, bx, by, cx, cy, dx, dy)
 
 
 def polygon_signed_area(points: list[tuple[float, float]]) -> float:
@@ -77,6 +118,7 @@ def segments_properly_intersect(
 
 
 __all__ = [
+    "HAS_RUST_ROBUST",
     "incircle",
     "orient2d",
     "polygon_signed_area",

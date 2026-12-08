@@ -1,0 +1,44 @@
+name: Build Linux Wheels
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-pure-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build kurva-core wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kurva-linux-wheels
+          path: dist/*.whl
+
+  build-rust-robust:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build kurva_robust manylinux wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          manylinux: "2_28"
+          args: --release --out dist -m rust_robust/Cargo.toml -i python${{ matrix.python-version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kurva-linux-wheels
+          path: dist/*.whl
