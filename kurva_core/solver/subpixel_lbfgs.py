@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import minimize
 
+from kurva_core.solver.lbfgs_numba import chain_energy_and_grad
+
 
 @dataclass(frozen=True, slots=True)
 class RefinedChain:
@@ -68,6 +70,8 @@ def _subsample_chain(
     if arr.shape[0] <= 6:
         return arr, closed
     step = max(1, int(round(max_step)))
+    if arr.shape[0] // step > 40:
+        step = max(step, arr.shape[0] // 40)
     idx = np.arange(0, arr.shape[0], step)
     if not closed and idx[-1] != arr.shape[0] - 1:
         idx = np.append(idx, arr.shape[0] - 1)
@@ -119,7 +123,7 @@ def refine_chain_lbfgs(
         )
     else:
         c_r = color_right
-    target_mid = 0.5 * (c_l + c_r)
+    target_mid = np.asarray(0.5 * (c_l + c_r), dtype=np.float64)
     contrast_sq = float(np.sum((c_l - c_r) ** 2))
 
     fairness_w = 0.35 * float(np.median(weights))
@@ -130,26 +134,25 @@ def refine_chain_lbfgs(
         if lock_end:
             bounds[-1] = (0.0, 0.0)
 
-    def _objective(d: np.ndarray) -> float:
-        cand = pts + d[:, None] * normals
-        u_val = _bilinear_sample(udf, cand[:, 0], cand[:, 1])
-        loss = 0.5 * float(np.sum(weights * (u_val * u_val)))
-        if contrast_sq > 1e-4:
-            rgb_val = _bilinear_sample(lin, cand[:, 0], cand[:, 1])
-            diff = rgb_val - target_mid[None, :]
-            loss += (4.0 / contrast_sq) * float(np.sum(weights * np.sum(diff * diff, axis=1)))
-        if closed:
-            lap = np.roll(d, -1) - 2.0 * d + np.roll(d, 1)
-            loss += 0.5 * fairness_w * float(np.sum(lap * lap))
-        else:
-            lap = d[2:] - 2.0 * d[1:-1] + d[:-2]
-            loss += 0.5 * fairness_w * float(np.sum(lap * lap))
-        return loss
+    def _objective_and_grad(d: np.ndarray) -> tuple[float, np.ndarray]:
+        return chain_energy_and_grad(
+            d,
+            pts,
+            normals,
+            weights,
+            udf,
+            lin,
+            target_mid,
+            contrast_sq,
+            fairness_w,
+            closed,
+        )
 
     res = minimize(
-        _objective,
+        _objective_and_grad,
         np.zeros(n, dtype=np.float64),
         method="L-BFGS-B",
+        jac=True,
         bounds=bounds,
         options={"maxiter": max_iter, "ftol": 1e-6},
     )
