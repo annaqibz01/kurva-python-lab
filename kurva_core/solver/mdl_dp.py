@@ -148,16 +148,36 @@ def solve_mdl_dp(
     dp[0] = 0.0
     backptr: list[tuple[int, Primitive] | None] = [None] * n
 
+    junc_terms = [
+        -eta_junc * math.log(_sample_prob(prob_c0, pts[i])) if i > 0 else 0.0 for i in range(n)
+    ]
+
     for j in range(1, n):
         i_start = max(0, j - w_max)
         for i in range(i_start, j):
-            cands = _fit_segment_candidates(pts, moments, i, j)
             sub_pts = pts[i : j + 1]
             sub_inv = inv_var[i : j + 1]
-            p_c0 = _sample_prob(prob_c0, pts[i])
-            junc_term = -eta_junc * math.log(p_c0) if i > 0 else 0.0
+            p0 = (float(sub_pts[0, 0]), float(sub_pts[0, 1]))
+            p1 = (float(sub_pts[-1, 0]), float(sub_pts[-1, 1]))
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            seg_len = math.hypot(dx, dy)
+            if seg_len < 1e-8:
+                line_res = np.hypot(sub_pts[:, 0] - p0[0], sub_pts[:, 1] - p0[1])
+            else:
+                nx, ny = -dy / seg_len, dx / seg_len
+                line_res = np.abs((sub_pts[:, 0] - p0[0]) * nx + (sub_pts[:, 1] - p0[1]) * ny)
+            junc_term = junc_terms[i]
+            line_cand = LineSegment(p0=p0, p1=p1)
+            if (
+                sub_pts.shape[0] < 4
+                or float(np.max(line_res)) < 0.25
+                or (j - i > 10 and (j - i) % 4 != 0)
+            ):
+                cands: list[Primitive] = [line_cand]
+            else:
+                cands = _fit_segment_candidates(pts, moments, i, j)
             for cand in cands:
-                res = primitive_perp_residuals(cand, sub_pts)
+                res = line_res if cand is line_cand else primitive_perp_residuals(cand, sub_pts)
                 data_term = 0.5 * float(np.sum((res * res) * sub_inv))
                 cand_cost = dp[i] + data_term + lambda_mdl * cand.bits + junc_term
                 if cand_cost < dp[j]:

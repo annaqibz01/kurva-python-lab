@@ -1,4 +1,4 @@
-"""Stage 4: Dual Planar-Graph SVG serialization (watertight_stacked & exact_cutout)."""
+"""Stage 4: Dual Planar-Graph SVG serialization with gradients & albedo merge."""
 
 from __future__ import annotations
 
@@ -8,7 +8,13 @@ from typing import Literal
 import numpy as np
 
 from kurva_core.color.spaces import linear_to_srgb, oklab_to_linear_rgb
+from kurva_core.serialize.albedo_merge import MergedRenderItem, merge_cross_face_albedos
 from kurva_core.serialize.containment import ContainmentDAG, build_containment_dag
+from kurva_core.serialize.gradients import (
+    FaceFill,
+    GradientDef,
+    LinearGradientDef,
+)
 from kurva_core.solver.levien_quartic import arc_to_cubic_goldapp
 from kurva_core.solver.primitives import (
     CirclePrimitive,
@@ -48,8 +54,7 @@ def _primitives_to_path_d(prims: list[Primitive], closed: bool = True) -> str:
         elif isinstance(prim, CubicBezier):
             parts.append(
                 f"C {prim.p1[0]:.3f} {prim.p1[1]:.3f} "
-                f"{prim.p2[0]:.3f} {prim.p2[1]:.3f} "
-                f"{prim.p3[0]:.3f} {prim.p3[1]:.3f}"
+                f"{prim.p2[0]:.3f} {prim.p2[1]:.3f} {prim.p3[0]:.3f} {prim.p3[1]:.3f}"
             )
         elif isinstance(prim, CircularArc):
             dtheta = prim.theta1 - prim.theta0
@@ -99,6 +104,42 @@ def _whole_shape_element(prim: Primitive, fill: str, extra_attrs: str = "") -> s
     raise TypeError(f"Not a whole-shape primitive: {type(prim).__name__}")
 
 
+def _format_gradient_def(grad: GradientDef) -> list[str]:
+    """Serialize a LinearGradientDef or RadialGradientDef into SVG <defs> lines."""
+    if isinstance(grad, LinearGradientDef):
+        hdr = (
+            f'    <linearGradient id="{grad.grad_id}" gradientUnits="userSpaceOnUse" '
+            f'color-interpolation="linearRGB" '
+            f'x1="{grad.x1:.3f}" y1="{grad.y1:.3f}" x2="{grad.x2:.3f}" y2="{grad.y2:.3f}">'
+        )
+        end_tag = "    </linearGradient>"
+    else:
+        hdr = (
+            f'    <radialGradient id="{grad.grad_id}" gradientUnits="userSpaceOnUse" '
+            f'color-interpolation="linearRGB" '
+            f'cx="{grad.cx:.3f}" cy="{grad.cy:.3f}" r="{grad.r:.3f}" '
+            f'fx="{grad.fx:.3f}" fy="{grad.fy:.3f}">'
+        )
+        end_tag = "    </radialGradient>"
+
+    out = [hdr]
+    for s in grad.stops:
+        col = _oklab_to_svg_rgb(s.color_oklab)
+        op_attr = f' stop-opacity="{s.opacity:.3f}"' if s.opacity < 0.999 else ""
+        out.append(f'      <stop offset="{s.offset:.4f}" stop-color="{col}"{op_attr}/>')
+    out.append(end_tag)
+    return out
+
+
+def _emit_prims(prims: list[Primitive], fill: str, extra_attrs: str) -> str | None:
+    if len(prims) == 1 and isinstance(
+        prims[0], (CirclePrimitive, EllipsePrimitive, RoundedRectPrimitive)
+    ):
+        return "  " + _whole_shape_element(prims[0], fill, extra_attrs)
+    d_str = _primitives_to_path_d(prims, closed=True)
+    return f'  <path d="{d_str}" fill="{fill}"{extra_attrs}/>' if d_str else None
+
+
 def export_svg(
     dcel: DCEL,
     face_primitives: dict[int, list[Primitive]],
@@ -107,19 +148,18 @@ def export_svg(
     height: int,
     mode: SvgMode = "watertight_stacked",
     dag: ContainmentDAG | None = None,
+    face_fills: dict[int, FaceFill] | None = None,
+    enable_albedo_merge: bool = True,
 ) -> str:
-    """Serialize DCEL faces and fitted primitives into watertight_stacked or exact_cutout SVG."""
+    """Serialize DCEL faces, gradients, and merged albedos into dual-mode SVG."""
     if dag is None:
         dag = build_containment_dag(dcel)
 
-    lines: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-        f'viewBox="0 0 {width} {height}">'
-    ]
-
-    for idx, fid in enumerate(dag.ordered_faces):
+    resolved_fills: dict[int, FaceFill] = {}
+    resolved_prims: dict[int, list[Primitive]] = {}
+    for fid in dag.ordered_faces:
         face = dcel.faces[fid]
-        fill = _oklab_to_svg_rgb(face.oklab_color)
+        resolved_fills[fid] = (face_fills or {}).get(fid, FaceFill(base_color=face.oklab_color))
         prims = face_primitives.get(fid, [])
         if not prims:
             poly = dcel.face_polygon(fid)
@@ -128,32 +168,63 @@ def export_svg(
                     LineSegment(p0=poly[i], p1=poly[(i + 1) % len(poly)])
                     for i in range(len(poly))
                 ]
-        if not prims:
-            continue
+        resolved_prims[fid] = prims
 
-        # In watertight_stacked mode, apply sub-pixel Porter-Duff underlap on non-top faces
-        # and pinwheel faces to eliminate 25% background-bleed gaps; exact_cutout uses zero overlap.
-        extra_attrs = ""
-        if mode == "watertight_stacked":
-            is_underlying = bool(dag.children.get(fid)) or (fid in dag.pinwheel_faces) or (
-                idx < len(dag.ordered_faces) - 1
+    if mode == "watertight_stacked" and enable_albedo_merge:
+        items = merge_cross_face_albedos(dcel, dag, resolved_prims, resolved_fills)
+    else:
+        items = [
+            MergedRenderItem(
+                face_ids=[fid],
+                base_color=resolved_fills[fid].base_color,
+                base_gradient=resolved_fills[fid].base_gradient,
+                base_primitives=resolved_prims[fid],
+                overlays=[(resolved_prims[fid], ov) for ov in resolved_fills[fid].overlays],
+                is_underlying=False,
+                is_pinwheel=fid in dag.pinwheel_faces,
             )
-            if is_underlying:
-                setback_w = 0.65 if fid in dag.pinwheel_faces else 0.50
-                extra_attrs = (
-                    f' stroke="{fill}" stroke-width="{setback_w:.2f}" stroke-linejoin="round"'
-                )
+            for fid in dag.ordered_faces
+        ]
+
+    defs_map: dict[str, GradientDef] = {}
+    for item in items:
+        if item.base_gradient is not None:
+            defs_map[item.base_gradient.grad_id] = item.base_gradient
+        for _ov_p, ov_g in item.overlays:
+            defs_map[ov_g.grad_id] = ov_g
+
+    lines: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}">'
+    ]
+    if defs_map:
+        lines.append("  <defs>")
+        for grad in defs_map.values():
+            lines.extend(_format_gradient_def(grad))
+        lines.append("  </defs>")
+
+    for item in items:
+        if not item.base_primitives:
+            continue
+        fill = (
+            f"url(#{item.base_gradient.grad_id})"
+            if item.base_gradient
+            else _oklab_to_svg_rgb(item.base_color)
+        )
+        extra_attrs = ""
+        if mode == "watertight_stacked" and item.is_underlying:
+            setback_w = 0.65 if item.is_pinwheel else 0.50
+            extra_attrs = f' stroke="{fill}" stroke-width="{setback_w:.2f}" stroke-linejoin="round"'
         elif mode == "exact_cutout":
             extra_attrs = ' stroke="none"'
 
-        if len(prims) == 1 and isinstance(
-            prims[0], (CirclePrimitive, EllipsePrimitive, RoundedRectPrimitive)
-        ):
-            lines.append("  " + _whole_shape_element(prims[0], fill, extra_attrs))
-        else:
-            d_str = _primitives_to_path_d(prims, closed=True)
-            if d_str:
-                lines.append(f'  <path d="{d_str}" fill="{fill}"{extra_attrs}/>')
+        el = _emit_prims(item.base_primitives, fill, extra_attrs)
+        if el:
+            lines.append(el)
+        for ov_prims, ov_grad in item.overlays:
+            ov_el = _emit_prims(ov_prims, f"url(#{ov_grad.grad_id})", ' stroke="none"')
+            if ov_el:
+                lines.append(ov_el)
 
     for w_prims, w_oklab in wire_primitives:
         stroke_col = _oklab_to_svg_rgb(w_oklab)
