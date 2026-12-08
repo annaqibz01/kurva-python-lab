@@ -6,3 +6,7 @@ __pycache__/
 dist/
 build/
 .venv/
+rust_robust/target/
+*.pyd
+*.so
+*.whl
