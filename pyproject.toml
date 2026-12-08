@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 onnx = ["onnxruntime>=1.18"]
-dev = ["pytest>=8.0", "ruff>=0.4"]
+dev = ["pytest>=8.0", "ruff>=0.4", "maturin>=1.7"]
 
 [tool.setuptools.packages.find]
 include = ["kurva_core*", "kurva_eval*"]

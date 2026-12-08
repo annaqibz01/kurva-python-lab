@@ -24,8 +24,12 @@ from kurva_core.fields import (
     SUBPIXEL_GRID_SCALE,
     UDF_TRUNCATION_PX,
     FieldTensorSpec,
+    PerceptionFieldProvider,
+    PureGeometryProvider,
     SchemaMismatchError,
+    validate_field_tensor,
 )
+from kurva_core.pipeline import PipelineConfig, PipelineResult, vectorize_pure_geometry
 
 __all__ = [
     "CHANNEL_NAMES",
@@ -34,9 +38,15 @@ __all__ = [
     "FIELD_DTYPE",
     "FIELD_NUM_CHANNELS",
     "FieldTensorSpec",
+    "PerceptionFieldProvider",
+    "PipelineConfig",
+    "PipelineResult",
+    "PureGeometryProvider",
     "SUBPIXEL_GRID_SCALE",
     "SchemaMismatchError",
     "UDF_TRUNCATION_PX",
+    "validate_field_tensor",
+    "vectorize_pure_geometry",
     "compute_active_tile_mask",
     "estimate_blend_gamma",
     "estimate_edge_blur",
