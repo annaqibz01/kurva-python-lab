@@ -10,3 +10,4 @@ rust_robust/target/
 *.pyd
 *.so
 *.whl
+models/**/*.onnx

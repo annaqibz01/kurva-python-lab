@@ -1,0 +1,14 @@
+{
+  "feature_schema_version": "3.1.0",
+  "training_commit_sha": "0000000",
+  "backbone_fp32_filename": "backbone_fp32.onnx",
+  "backbone_fp32_sha256": "db12828b1b4f4acd9125ea76af173c1c0acf7de1e7665e3b74d6a110c66b6856",
+  "backbone_int8_qdq_filename": "backbone_int8_qdq.onnx",
+  "backbone_int8_qdq_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "calibration": {
+    "method": "MinMax",
+    "num_calibration_samples": 16,
+    "per_channel_weights": true,
+    "fp16_final_heads": true
+  }
+}

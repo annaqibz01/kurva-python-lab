@@ -9,6 +9,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from kurva_core.color.spaces import preprocess_dual_space
 from kurva_core.fields.schema import (
     CHANNEL_NAMES,
     FEATURE_SCHEMA_VERSION,
@@ -30,9 +31,21 @@ class _OrtSessionAdapter:
 
     def __init__(self, session: Any) -> None:
         self._session = session
-        self._input_name: str = session.get_inputs()[0].name
+        inp = session.get_inputs()[0]
+        self._input_name: str = inp.name
+        c_dim = inp.shape[1] if len(inp.shape) == 4 else None
+        self._input_channels: int | None = c_dim if isinstance(c_dim, int) else None
 
     def __call__(self, inputs: np.ndarray) -> np.ndarray:
+        if self._input_channels == 6 and inputs.shape[1] == 3:
+            hwc = np.transpose(inputs, (0, 2, 3, 1))
+            feats = [
+                np.concatenate([d.linear_rgb, d.oklab], axis=-1)
+                for d in (preprocess_dual_space(x) for x in hwc)
+            ]
+            inputs = np.ascontiguousarray(
+                np.transpose(np.stack(feats, axis=0), (0, 3, 1, 2)), dtype=np.float32
+            )
         outputs = self._session.run(None, {self._input_name: inputs})
         return np.asarray(outputs[0], dtype=np.float32)
 
@@ -42,43 +55,30 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
     if not isinstance(manifest, Mapping):
         raise ValueError("Manifest must be a JSON object mapping.")
 
-    if "schema_version" in manifest and manifest["schema_version"] != FEATURE_SCHEMA_VERSION:
-        raise ValueError(
-            f"Manifest schema_version {manifest['schema_version']!r} "
-            f"does not match expected {FEATURE_SCHEMA_VERSION!r}."
-        )
+    schema_ver = manifest.get("schema_version", manifest.get("feature_schema_version"))
+    if schema_ver is not None and schema_ver != FEATURE_SCHEMA_VERSION:
+        raise ValueError(f"Manifest schema {schema_ver!r} != {FEATURE_SCHEMA_VERSION!r}.")
 
     num_channels = manifest.get("num_channels", manifest.get("out_channels"))
     if num_channels is not None and int(num_channels) != FIELD_NUM_CHANNELS:
-        raise ValueError(
-            f"Manifest channel count {num_channels} does not match "
-            f"FIELD_NUM_CHANNELS={FIELD_NUM_CHANNELS}."
-        )
+        raise ValueError(f"Channels {num_channels} != FIELD_NUM_CHANNELS={FIELD_NUM_CHANNELS}.")
 
     channel_names = manifest.get("channel_names", manifest.get("channels"))
     if isinstance(channel_names, int):
         if channel_names != FIELD_NUM_CHANNELS:
-            raise ValueError(
-                f"Manifest channels={channel_names} does not match "
-                f"FIELD_NUM_CHANNELS={FIELD_NUM_CHANNELS}."
-            )
+            raise ValueError(f"Manifest channels={channel_names} != {FIELD_NUM_CHANNELS}.")
     elif channel_names is not None:
         if not isinstance(channel_names, Sequence) or isinstance(channel_names, (str, bytes)):
             raise ValueError("Manifest channel_names must be a sequence of strings.")
         if len(channel_names) != FIELD_NUM_CHANNELS:
-            raise ValueError(
-                f"Manifest channel_names length {len(channel_names)} != {FIELD_NUM_CHANNELS}."
-            )
+            raise ValueError(f"channel_names len {len(channel_names)} != {FIELD_NUM_CHANNELS}.")
         if tuple(channel_names) != CHANNEL_NAMES:
             raise ValueError(
-                f"Manifest channel_names {tuple(channel_names)!r} "
-                f"does not match expected order {CHANNEL_NAMES!r}."
+                f"Manifest channel_names do not match expected order {CHANNEL_NAMES!r}."
             )
     elif num_channels is None:
-        raise ValueError(
-            "Manifest must specify 'num_channels' or 'channel_names' matching "
-            f"FIELD_NUM_CHANNELS={FIELD_NUM_CHANNELS}."
-        )
+        if "feature_schema_version" not in manifest or "backbone_fp32_filename" not in manifest:
+            raise ValueError(f"Manifest must specify channels={FIELD_NUM_CHANNELS}.")
 
     input_rank = manifest.get("input_rank")
     if input_rank is not None and int(input_rank) != 4:
@@ -179,7 +179,7 @@ class OnnxHybridProvider:
 
     def __init__(
         self,
-        model_path: str | Path = "backbone_fp32.onnx",
+        model_path: str | Path | None = None,
         manifest_path: str | Path | None = None,
         *,
         manifest: Mapping[str, Any] | None = None,
@@ -188,12 +188,12 @@ class OnnxHybridProvider:
         intra_op_num_threads: int = 1,
         inter_op_num_threads: int = 1,
     ) -> None:
-        self.model_path = Path(model_path)
-        self.manifest_path = (
-            Path(manifest_path)
-            if manifest_path is not None
-            else self.model_path.with_name("manifest.json")
-        )
+        rel = Path("models/kurva_v3/backbone_fp32.onnx")
+        pkg = Path(__file__).resolve().parents[2] / rel
+        auto = rel if rel.exists() else (pkg if pkg.exists() else Path("backbone_fp32.onnx"))
+        self.model_path = Path(model_path) if model_path is not None else auto
+        default_man = self.model_path.with_name("manifest.json")
+        self.manifest_path = Path(manifest_path) if manifest_path is not None else default_man
         if manifest is not None:
             resolved_manifest = manifest
         else:
