@@ -1,125 +1,145 @@
-"""CLI entrypoint for closed-loop real-image A/B vectorization evaluation."""
+"""Closed-loop real image A/B evaluation CLI (Baseline vs Hybrid Kurva v3)."""
 
 from __future__ import annotations
 
 import argparse
-import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
-
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kurva_eval.real_image_eval import run_ab_evaluation
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build CLI argument parser for real-image A/B evaluation."""
+    """Create argument parser for real image A/B evaluation."""
     parser = argparse.ArgumentParser(
-        description="Closed-loop A/B vectorization evaluation (Baseline vs Hybrid Kurva v3)."
+        description="Run closed-loop A/B vectorization evaluation on a real raster image."
     )
-    parser.add_argument("--image", required=True, help="Path to input PNG/JPG/WEBP raster image.")
+    parser.add_argument("--image", required=True, help="Path to input PNG, JPG, or WEBP image.")
     parser.add_argument(
-        "--out-dir",
-        default="eval_output",
-        help="Directory for SVG, PNG render, heatmap, and metrics.json artifacts.",
+        "--out-dir", default="eval_output", help="Output directory for SVG, PNG, and metrics."
     )
     parser.add_argument(
-        "--budget-ms",
-        type=float,
-        default=2500.0,
-        help="Anytime budget in milliseconds for Phase 4 tiling and refinement.",
+        "--budget-ms", type=float, default=2500.0, help="Anytime budget in milliseconds."
     )
     parser.add_argument(
         "--saliency-threshold",
         type=float,
         default=0.05,
-        help="Coarse saliency threshold for sparse tile skipping.",
+        help="Minimum tile saliency threshold for ONNX refinement.",
     )
     parser.add_argument(
-        "--max-iters",
+        "--max-iters", type=int, default=2, help="Maximum closed-loop refinement iterations."
+    )
+    parser.add_argument(
+        "--max-colors",
+        "--num-colors",
         type=int,
-        default=2,
-        help="Maximum closed-loop Oklab residual refinement iterations.",
+        default=0,
+        dest="max_colors",
+        help="Strict core color count (0 = auto plateau mode capped at 32).",
+    )
+    parser.add_argument(
+        "--min-area",
+        type=int,
+        default=8,
+        help="Minimum connected region area in pixels before speckle absorption.",
+    )
+    parser.add_argument(
+        "--corner-angle",
+        type=float,
+        default=115.0,
+        help="Interior corner angle threshold in degrees for sharp corner locking.",
+    )
+    parser.add_argument(
+        "--bezier-tol",
+        type=float,
+        default=0.60,
+        help="Sub-pixel cubic Bezier fitting tolerance in pixels.",
     )
     parser.add_argument(
         "--micro-stroke",
         type=float,
         default=0.35,
-        help="Micro-stroke width for anti-aliasing seam suppression (default 0.35).",
+        help="Same-color anti-seam micro-stroke width in SVG units.",
     )
     parser.add_argument(
         "--no-stroke",
         action="store_true",
-        help="Disable micro-stroke (sets micro_stroke_width=0.0 for stroke='none').",
-    )
-    parser.add_argument(
-        "--num-colors",
-        type=int,
-        default=0,
-        help="Target palette color count (0 for automatic adaptive selection).",
+        help="Disable micro-stroke (emit stroke='none' for cut-ready paths).",
     )
     return parser
 
 
+def _row(label: str, b_val: str, h_val: str, d_val: str) -> str:
+    return f"{label:<24} | {b_val:>14} | {h_val:>14} | {d_val:>16}"
+
+
 def format_summary_table(metrics: dict) -> str:
-    """Format a clean ASCII comparison table for stdout."""
-    b = metrics["baseline"]
-    h = metrics["hybrid_v3"]
-    d = metrics["delta"]
+    """Render a clean ASCII comparison table for stdout."""
+    base = metrics["baseline"]
+    hyb = metrics["hybrid_v3"]
+    delta = metrics["delta"]
     dims = metrics["dimensions"]
-    rows = [
-        ("Metric", "Baseline", "Hybrid v3", "Delta"),
-        ("-" * 24, "-" * 12, "-" * 12, "-" * 12),
-        (
+    cfg = metrics["config"]
+    name = Path(metrics["image"]).name
+    lines = [
+        f"Real Image A/B Evaluation: {name} ({dims['width']}x{dims['height']})",
+        f"Mode: {hyb['mode']} | Micro-stroke: {cfg['micro_stroke_width']:.2f}"
+        f" | Max-colors: {cfg['max_colors']}",
+        "-" * 78,
+        _row("Metric", "Baseline", "Hybrid v3", "Delta"),
+        "-" * 78,
+        _row(
             "Mean Oklab Delta-E",
-            f"{b['mean_delta_e_ok']:.5f}",
-            f"{h['mean_delta_e_ok']:.5f}",
-            f"{d['mean_delta_e_improvement']:+.5f}",
+            f"{base['mean_delta_e_ok']:.5f}",
+            f"{hyb['mean_delta_e_ok']:.5f}",
+            f"{delta['mean_delta_e_improvement']:+.5f}",
         ),
-        (
+        _row(
             "P95 Oklab Delta-E",
-            f"{b['p95_delta_e_ok']:.5f}",
-            f"{h['p95_delta_e_ok']:.5f}",
-            f"{d['p95_delta_e_improvement']:+.5f}",
+            f"{base['p95_delta_e_ok']:.5f}",
+            f"{hyb['p95_delta_e_ok']:.5f}",
+            f"{delta['p95_delta_e_improvement']:+.5f}",
         ),
-        (
-            "Face Count",
-            f"{b['face_count']}",
-            f"{h['face_count']}",
-            f"{h['face_count'] - b['face_count']:+d}",
+        _row(
+            "Planar Faces",
+            f"{base['face_count']}",
+            f"{hyb['face_count']}",
+            f"{hyb['face_count'] - base['face_count']:+d}",
         ),
-        (
-            "Path Count",
-            f"{b['path_count']}",
-            f"{h['path_count']}",
-            f"{h['path_count'] - b['path_count']:+d}",
+        _row(
+            "SVG Paths",
+            f"{base['path_count']}",
+            f"{hyb['path_count']}",
+            f"{hyb['path_count'] - base['path_count']:+d}",
         ),
-        ("Segments", f"{b['segments']}", f"{h['segments']}", f"{d['segment_diff']:+d}"),
-        (
+        _row(
+            "Bezier Segments",
+            f"{base['segments']}",
+            f"{hyb['segments']}",
+            f"{delta['segment_diff']:+d}",
+        ),
+        _row(
             "Wall-Clock (ms)",
-            f"{b['wall_clock_ms']:.2f}",
-            f"{h['wall_clock_ms']:.2f}",
-            f"{d['latency_diff_ms']:+.2f}",
+            f"{base['wall_clock_ms']:.2f}",
+            f"{hyb['wall_clock_ms']:.2f}",
+            f"{delta['latency_diff_ms']:+.2f}",
         ),
+        "-" * 78,
         (
-            "Tiles (active/skip/tot)",
-            "n/a",
-            f"{h['active_tiles']}/{h['skipped_tiles']}/{h['total_tiles']}",
-            f"skip={h['tile_skip_ratio']:.1%}",
+            f"Tiles (active/skipped/total): {hyb['active_tiles']}/"
+            f"{hyb['skipped_tiles']}/{hyb['total_tiles']} "
+            f"(skip={hyb['tile_skip_ratio'] * 100:.1f}%) | "
+            f"Refinement iters: {hyb['iterations_run']} | Snapped: {hyb['snapped_primitives']}"
         ),
     ]
-    header = f"Image: {metrics['image']} ({dims['width']}x{dims['height']}, mode={h['mode']})"
-    lines = [header, "=" * len(header)]
-    for col0, col1, col2, col3 in rows:
-        lines.append(f"{col0:<24} | {col1:>12} | {col2:>12} | {col3:>12}")
     return "\n".join(lines)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     args = build_parser().parse_args(argv)
-    micro_stroke = 0.0 if args.no_stroke else float(args.micro_stroke)
+    micro_stroke = 0.0 if args.no_stroke else args.micro_stroke
     metrics = run_ab_evaluation(
         args.image,
         out_dir=args.out_dir,
@@ -127,7 +147,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         saliency_threshold=args.saliency_threshold,
         max_iters=args.max_iters,
         micro_stroke_width=micro_stroke,
-        num_colors=args.num_colors,
+        max_colors=args.max_colors,
+        min_area_px=args.min_area,
+        corner_angle_deg=args.corner_angle,
+        bezier_tolerance_px=args.bezier_tol,
     )
     print(format_summary_table(metrics))
     return 0
