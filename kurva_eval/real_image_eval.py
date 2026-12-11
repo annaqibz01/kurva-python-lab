@@ -1,127 +1,43 @@
-"""Closed-loop A/B evaluation helpers comparing baseline vs Phase 4 Kurva v3."""
+"""Closed-loop real-image A/B evaluation: baseline vs planar Oklab + ONNX hybrid."""
 
 from __future__ import annotations
 
+import io
 import json
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import resvg_py
 from PIL import Image
 
-from kurva_core.inference import (
-    AnytimeBudgetGovernor,
-    DualResolutionSparseTiler,
-    OklabResidualRefiner,
-    OnnxHybridProvider,
-)
-from kurva_core.pipeline import (
-    PipelineConfig,
-    Primitive,
-    SvgMode,
-    analyze_face_fills,
-    build_containment_dag,
-    build_dcel,
-    build_merged_regions,
-    detect_structural_relations,
-    export_svg,
-    preprocess_dual_space,
-    refine_chain_lbfgs,
-    run_field_guided_watershed,
-    solve_alm_curves,
-    solve_mdl_dp,
-    vectorize_pure_geometry,
-)
+from kurva_core.export.svg_planar_exporter import SvgExportConfig, count_planar_segments
+from kurva_core.inference.neural_boundary_refiner import run_planar_neural_refinement
+from kurva_core.inference.onnx_provider import OnnxHybridProvider
+from kurva_core.pipeline import PipelineConfig, vectorize_pure_geometry
 from kurva_eval.ab_visuals import compute_delta_e_stats, save_delta_e_comparison
-from kurva_eval.metrics import count_svg_primitives_and_params, rasterize_svg_resvg
 
 
 def load_srgb_image(image_path: str | Path) -> np.ndarray:
-    """Load PNG, JPG, or WEBP image into an (H, W, 3) uint8 sRGB array."""
+    """Load PNG/JPG/WEBP raster as uint8 RGB (H, W, 3) composited over white."""
     with Image.open(image_path) as img:
-        return np.asarray(img.convert("RGB"), dtype=np.uint8)
+        rgb = img.convert("RGB")
+        return np.asarray(rgb, dtype=np.uint8)
 
 
-def _fast_region_reconstruct(field_chw: np.ndarray, target_srgb: np.ndarray) -> np.ndarray:
-    """Fast watershed-guided color reconstruction in float32 [0, 1] sRGB."""
-    field_hwc = np.transpose(field_chw, (1, 2, 0)).astype(np.float32)
-    ws = run_field_guided_watershed(field_hwc)
-    labels = ws.labels
-    recon = np.zeros_like(target_srgb, dtype=np.float32)
-    target_f = target_srgb.astype(np.float32) / 255.0
-    for lbl in range(1, int(labels.max()) + 1):
-        mask = labels == lbl
-        if np.any(mask):
-            recon[mask] = target_f[mask].mean(axis=0)
-    return recon
+def rasterize_svg_resvg(svg_text: str, width: int, height: int) -> np.ndarray:
+    """Rasterize an SVG string to uint8 RGB (H, W, 3) via resvg."""
+    png_bytes = resvg_py.svg_to_bytes(svg_text, width=int(width), height=int(height))
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        rgba = np.asarray(img.convert("RGBA"), dtype=np.uint8)
+    alpha = rgba[..., 3:4].astype(np.float32) / 255.0
+    rgb = rgba[..., :3].astype(np.float32) * alpha + 255.0 * (1.0 - alpha)
+    return np.clip(np.round(rgb), 0, 255).astype(np.uint8)
 
 
-def vectorize_from_field(
-    image_srgb: np.ndarray,
-    field_hwc: np.ndarray,
-    mode: SvgMode = "watertight_stacked",
-    config: PipelineConfig | None = None,
-) -> tuple[str, int]:
-    """Run Stage 2-4 curve solver from a precomputed (H, W, 11) perception field."""
-    cfg = config or PipelineConfig()
-    h, w = image_srgb.shape[:2]
-    dual = preprocess_dual_space(image_srgb)
-
-    ws = run_field_guided_watershed(field_hwc)
-    merged = build_merged_regions(ws.labels, dual.oklab, tau_merge=cfg.tau_merge)
-    dcel = build_dcel(merged, junction_nodes=ws.junction_nodes, wire_polylines=ws.wire_polylines)
-
-    prob_c0 = field_hwc[..., 5].astype(np.float64)
-    udf = field_hwc[..., 0].astype(np.float64)
-    face_primitives: dict[int, list[Primitive]] = {}
-    num_prims = 0
-
-    for fid, face in dcel.faces.items():
-        if face.is_exterior or face.outer_he < 0:
-            continue
-        poly = dcel.face_polygon(fid)
-        if len(poly) < 3:
-            continue
-        refined = refine_chain_lbfgs(
-            poly + [poly[0]], field_hwc, dual.linear_rgb, max_iter=cfg.lbfgs_iters
-        )
-        fitted = solve_mdl_dp(
-            refined, prob_c0=prob_c0, w_max=cfg.w_max,
-            lambda_mdl=cfg.lambda_mdl, eta_junc=cfg.eta_junc,
-        )
-        face_primitives[fid] = fitted.primitives
-        num_prims += len(fitted.primitives)
-
-    if cfg.enable_subsolver_3c and face_primitives:
-        rel_report = detect_structural_relations(face_primitives)
-        if rel_report.relations:
-            locked = {(v.x, v.y) for v in dcel.vertices.values() if v.locked}
-            alm_res = solve_alm_curves(
-                face_primitives, rel_report.relations, udf=udf,
-                locked_coords=locked, tau_snap=cfg.tau_snap,
-            )
-            face_primitives = alm_res.face_primitives
-
-    wire_primitives: list[tuple[list[Primitive], tuple[float, float, float]]] = []
-    for wire_pts in ws.wire_polylines:
-        refined_w = refine_chain_lbfgs(
-            wire_pts, field_hwc, dual.linear_rgb, max_iter=cfg.lbfgs_iters
-        )
-        fitted_w = solve_mdl_dp(
-            refined_w, prob_c0=prob_c0, w_max=cfg.w_max,
-            lambda_mdl=cfg.lambda_mdl, eta_junc=cfg.eta_junc,
-        )
-        wire_primitives.append((fitted_w.primitives, (0.0, 0.0, 0.0)))
-        num_prims += len(fitted_w.primitives)
-
-    dag = build_containment_dag(dcel)
-    face_fills = analyze_face_fills(merged, dual.oklab, list(face_primitives.keys()))
-    svg_text = export_svg(
-        dcel, face_primitives, wire_primitives, w, h,
-        mode=mode, dag=dag, face_fills=face_fills,
-    )
-    return svg_text, num_prims
+def _count_svg_paths(svg_text: str) -> int:
+    return svg_text.count("<path ")
 
 
 def run_ab_evaluation(
@@ -131,92 +47,99 @@ def run_ab_evaluation(
     budget_ms: float = 2500.0,
     saliency_threshold: float = 0.05,
     max_iters: int = 2,
+    micro_stroke_width: float = 0.35,
+    num_colors: int = 0,
     provider: OnnxHybridProvider | None = None,
 ) -> dict[str, Any]:
-    """Run closed-loop A/B vectorization and write diagnostic artifacts."""
+    """Run closed-loop A/B vectorization on a real raster image and save artifacts."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    target_srgb = load_srgb_image(image_path)
-    h, w = target_srgb.shape[:2]
+    image_srgb = load_srgb_image(image_path)
+    h, w = image_srgb.shape[:2]
 
+    # Path A: Baseline (No ONNX)
     t0 = time.perf_counter()
-    base_res = vectorize_pure_geometry(target_srgb)
+    base_res = vectorize_pure_geometry(image_srgb, PipelineConfig())
     base_ms = (time.perf_counter() - t0) * 1000.0
+    base_render = rasterize_svg_resvg(base_res.svg, w, h)
+    base_de_map, base_mean_de, base_p95_de = compute_delta_e_stats(image_srgb, base_render)
+    base_prims = base_res.num_primitives
     (out_path / "baseline.svg").write_text(base_res.svg, encoding="utf-8")
-    base_render = rasterize_svg_resvg(base_res.svg, width=w, height=h)
     Image.fromarray(base_render).save(out_path / "baseline_render.png")
-    base_de_map, base_mean_de, base_p95_de = compute_delta_e_stats(target_srgb, base_render)
-    base_svg_stats = count_svg_primitives_and_params(base_res.svg)
 
-    onnx_provider = provider or OnnxHybridProvider()
-    tile_size = min(256, max(16, min(h, w)))
-    overlap = min(32, max(0, tile_size // 8))
-    governor = AnytimeBudgetGovernor(budget_ms=budget_ms)
-    tiler = DualResolutionSparseTiler(
-        onnx_provider, tile_size=tile_size, overlap=overlap,
-        saliency_threshold=saliency_threshold,
-    )
-    refiner = OklabResidualRefiner(
-        onnx_provider, tile_size=tile_size, overlap=overlap,
-        max_refinement_iters=max_iters,
-    )
-
+    # Path B: Planar Oklab + ONNX Sub-Pixel Refinement
+    if provider is None:
+        provider = OnnxHybridProvider(
+            model_path=Path("models/kurva_v3/backbone_fp32.onnx"),
+            manifest_path=Path("models/kurva_v3/manifest.json"),
+        )
+    export_cfg = SvgExportConfig(micro_stroke_width=micro_stroke_width)
     t1 = time.perf_counter()
-    tiling_res = tiler.run(target_srgb, budget_governor=governor)
-    init_recon = _fast_region_reconstruct(tiling_res.field, target_srgb)
-    refined = refiner.refine(
-        target_srgb, tiling_res.field, init_recon,
-        lambda fld: _fast_region_reconstruct(fld, target_srgb),
-        budget_governor=governor,
+    hyb_res = run_planar_neural_refinement(
+        image_srgb,
+        rasterize_svg_resvg,
+        provider=provider,
+        budget_ms=budget_ms,
+        saliency_threshold=saliency_threshold,
+        max_iters=max_iters,
+        num_colors=num_colors,
+        export_config=export_cfg,
     )
-    field_hwc = np.transpose(refined.field, (1, 2, 0)).astype(np.float32)
-    hybrid_svg, hybrid_segments = vectorize_from_field(target_srgb, field_hwc)
-    hybrid_ms = (time.perf_counter() - t1) * 1000.0
+    hyb_ms = (time.perf_counter() - t1) * 1000.0
+    hyb_render = hyb_res.reconstruction_srgb
+    hyb_de_map = hyb_res.delta_e_map
+    hyb_mean_de = float(np.mean(hyb_de_map))
+    hyb_p95_de = float(np.percentile(hyb_de_map, 95))
+    hyb_segments = count_planar_segments(hyb_res.graph)
 
-    (out_path / "hybrid_v3.svg").write_text(hybrid_svg, encoding="utf-8")
-    hybrid_render = rasterize_svg_resvg(hybrid_svg, width=w, height=h)
-    Image.fromarray(hybrid_render).save(out_path / "hybrid_v3_render.png")
-    hyb_de_map, hyb_mean_de, hyb_p95_de = compute_delta_e_stats(target_srgb, hybrid_render)
-    hyb_svg_stats = count_svg_primitives_and_params(hybrid_svg)
-
+    (out_path / "hybrid_v3.svg").write_text(hyb_res.svg, encoding="utf-8")
+    Image.fromarray(hyb_render).save(out_path / "hybrid_v3_render.png")
     save_delta_e_comparison(base_de_map, hyb_de_map, out_path / "delta_e_comparison.png")
 
     skip_ratio = (
-        tiling_res.skipped_tiles / tiling_res.total_tiles if tiling_res.total_tiles > 0 else 0.0
+        float(hyb_res.skipped_tiles) / float(hyb_res.total_tiles)
+        if hyb_res.total_tiles > 0
+        else 0.0
     )
     metrics: dict[str, Any] = {
         "image": str(image_path),
-        "dimensions": {"width": w, "height": h},
+        "dimensions": {"width": int(w), "height": int(h)},
         "config": {
-            "budget_ms": budget_ms,
-            "saliency_threshold": saliency_threshold,
-            "max_iters": max_iters,
+            "budget_ms": float(budget_ms),
+            "saliency_threshold": float(saliency_threshold),
+            "max_iters": int(max_iters),
+            "micro_stroke_width": float(micro_stroke_width),
+            "num_colors": int(num_colors),
         },
         "baseline": {
-            "wall_clock_ms": round(base_ms, 3),
-            "mean_delta_e_ok": round(base_mean_de, 6),
-            "p95_delta_e_ok": round(base_p95_de, 6),
-            "bezier_segments": int(base_res.num_primitives),
-            "svg_stats": base_svg_stats,
+            "mean_delta_e_ok": base_mean_de,
+            "p95_delta_e_ok": base_p95_de,
+            "segments": int(base_prims),
+            "face_count": int(base_res.num_faces),
+            "path_count": _count_svg_paths(base_res.svg),
+            "wall_clock_ms": round(base_ms, 2),
         },
         "hybrid_v3": {
-            "wall_clock_ms": round(hybrid_ms, 3),
-            "mean_delta_e_ok": round(hyb_mean_de, 6),
-            "p95_delta_e_ok": round(hyb_p95_de, 6),
-            "bezier_segments": int(hybrid_segments),
-            "active_tiles": int(tiling_res.active_tiles),
-            "skipped_tiles": int(tiling_res.skipped_tiles),
-            "total_tiles": int(tiling_res.total_tiles),
+            "mean_delta_e_ok": hyb_mean_de,
+            "p95_delta_e_ok": hyb_p95_de,
+            "segments": int(hyb_segments),
+            "face_count": int(len(hyb_res.graph.faces)),
+            "path_count": _count_svg_paths(hyb_res.svg),
+            "active_tiles": int(hyb_res.active_tiles),
+            "skipped_tiles": int(hyb_res.skipped_tiles),
+            "total_tiles": int(hyb_res.total_tiles),
             "tile_skip_ratio": round(skip_ratio, 4),
-            "refined_tiles": int(refined.refined_tile_count),
-            "refinement_iters": int(refined.iterations_run),
-            "svg_stats": hyb_svg_stats,
+            "iterations_run": int(hyb_res.iterations_run),
+            "mode": hyb_res.mode,
+            "snapped_primitives": int(hyb_res.snapped_primitives),
+            "wall_clock_ms": round(hyb_ms, 2),
+            "mean_delta_e_history": hyb_res.mean_delta_e_history,
         },
         "delta": {
-            "mean_delta_e_ok_improvement": round(base_mean_de - hyb_mean_de, 6),
-            "p95_delta_e_ok_improvement": round(base_p95_de - hyb_p95_de, 6),
-            "latency_diff_ms": round(hybrid_ms - base_ms, 3),
-            "segment_diff": int(hybrid_segments - base_res.num_primitives),
+            "mean_delta_e_improvement": round(base_mean_de - hyb_mean_de, 6),
+            "p95_delta_e_improvement": round(base_p95_de - hyb_p95_de, 6),
+            "segment_diff": int(hyb_segments - base_prims),
+            "latency_diff_ms": round(hyb_ms - base_ms, 2),
         },
     }
     (out_path / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
