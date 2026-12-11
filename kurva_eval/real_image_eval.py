@@ -16,6 +16,7 @@ from PIL import Image
 from kurva_core.export.svg_planar_exporter import SvgExportConfig, count_planar_segments
 from kurva_core.inference.neural_boundary_refiner import run_planar_neural_refinement
 from kurva_core.inference.onnx_provider import OnnxHybridProvider
+from kurva_core.inference.profile_presets import ProfileName
 from kurva_core.pipeline import vectorize_pure_geometry
 from kurva_eval.ab_visuals import compute_delta_e_stats, save_delta_e_comparison
 
@@ -48,12 +49,13 @@ def run_ab_evaluation(
     budget_ms: float = 2500.0,
     saliency_threshold: float = 0.05,
     max_iters: int = 2,
+    profile: ProfileName = "auto",
     micro_stroke_width: float = 0.35,
     max_colors: int = 0,
     num_colors: int = 0,
-    min_area_px: int = 8,
-    corner_angle_deg: float = 115.0,
-    bezier_tolerance_px: float = 0.60,
+    min_area_px: int | None = None,
+    corner_angle_deg: float | None = None,
+    bezier_tolerance_px: float | None = None,
     provider: OnnxHybridProvider | None = None,
 ) -> dict[str, Any]:
     """Run closed-loop A/B evaluation on a real raster image and write artifacts."""
@@ -86,6 +88,7 @@ def run_ab_evaluation(
         budget_ms=budget_ms,
         saliency_threshold=saliency_threshold,
         max_iters=max_iters,
+        profile=profile,
         max_colors=k_req,
         min_area_px=min_area_px,
         corner_angle_deg=corner_angle_deg,
@@ -108,19 +111,38 @@ def run_ab_evaluation(
 
     total_tiles = hybrid_res.total_tiles
     skip_ratio = (hybrid_res.skipped_tiles / total_tiles) if total_tiles > 0 else 0.0
+    routing = hybrid_res.routing
+    prof_cfg = hybrid_res.profile_config
+    routing_dict: dict[str, Any] = (
+        {
+            "selected_profile": routing.selected_profile,
+            "source": routing.source,
+            "confidence": round(routing.confidence, 4),
+            "probabilities": {k: round(v, 4) for k, v in routing.probabilities.items()},
+            "forensics": routing.forensics,
+        }
+        if routing is not None
+        else {"selected_profile": hybrid_res.mode, "source": "custom", "confidence": 1.0}
+    )
 
     metrics: dict[str, Any] = {
         "image": str(image_path),
         "dimensions": {"width": w, "height": h},
+        "routing": routing_dict,
         "config": {
             "budget_ms": budget_ms,
             "saliency_threshold": saliency_threshold,
             "max_iters": max_iters,
+            "profile": profile,
             "micro_stroke_width": micro_stroke_width,
-            "max_colors": k_req,
-            "min_area_px": min_area_px,
-            "corner_angle_deg": corner_angle_deg,
-            "bezier_tolerance_px": bezier_tolerance_px,
+            "max_colors": prof_cfg.max_colors if prof_cfg is not None else k_req,
+            "min_area_px": prof_cfg.min_area_px if prof_cfg is not None else min_area_px,
+            "corner_angle_deg": (
+                prof_cfg.corner_angle_deg if prof_cfg is not None else corner_angle_deg
+            ),
+            "bezier_tolerance_px": (
+                prof_cfg.bezier_tolerance_px if prof_cfg is not None else bezier_tolerance_px
+            ),
         },
         "baseline": {
             "mean_delta_e_ok": round(base_mean_de, 6),

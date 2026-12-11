@@ -18,6 +18,12 @@ from kurva_core.inference.oklab_quantizer import (
     quantize_oklab_regions,
 )
 from kurva_core.inference.onnx_provider import OnnxHybridProvider
+from kurva_core.inference.profile_presets import (
+    ProfileName,
+    VectorProfileConfig,
+    resolve_profile_config,
+)
+from kurva_core.inference.profile_router import ProfileRoutingResult, SmartProfileRouter
 from kurva_core.inference.sparse_tiling import DualResolutionSparseTiler
 from kurva_core.topology.curve_smoother import smooth_planar_graph
 from kurva_core.topology.planar_graph import PlanarGraph, build_planar_graph
@@ -39,6 +45,8 @@ class PlanarRefinementResult:
     total_tiles: int
     mode: str
     snapped_primitives: int
+    routing: ProfileRoutingResult | None = None
+    profile_config: VectorProfileConfig | None = None
 
 
 def fit_planar_graph_curves(
@@ -49,6 +57,7 @@ def fit_planar_graph_curves(
     oklab_L: np.ndarray | None = None,
     corner_angle_deg: float = 115.0,
     bezier_tolerance_px: float = 0.60,
+    allow_primitive_snap: bool = True,
 ) -> int:
     """Fit 3-layer sub-pixel smoothed G1 Beziers across all SharedEdges."""
     return smooth_planar_graph(
@@ -58,6 +67,7 @@ def fit_planar_graph_curves(
         field=field,
         corner_angle_deg=corner_angle_deg,
         bezier_tolerance_px=bezier_tolerance_px,
+        allow_primitive_snap=allow_primitive_snap,
     )
 
 
@@ -124,19 +134,41 @@ def run_planar_neural_refinement(
     budget_ms: float = 2500.0,
     saliency_threshold: float = 0.05,
     max_iters: int = 2,
+    profile: ProfileName = "auto",
+    profile_config: VectorProfileConfig | None = None,
     max_colors: int = 0,
     num_colors: int = 0,
-    min_area_px: int = 8,
-    corner_angle_deg: float = 115.0,
-    bezier_tolerance_px: float = 0.60,
+    min_area_px: int | None = None,
+    corner_angle_deg: float | None = None,
+    bezier_tolerance_px: float | None = None,
     export_config: SvgExportConfig | None = None,
 ) -> PlanarRefinementResult:
-    """Run plateau Oklab quantization, planar graph + 3-layer G1 smoothing, and refinement."""
+    """Run profile-routed Oklab quantization, planar graph + G1 smoothing, and refinement."""
     rgb_f = _to_srgb_float(image_srgb)
     oklab = _srgb_to_oklab(rgb_f)
     h, w, _ = rgb_f.shape
     k_req = max_colors if max_colors > 0 else num_colors
-    q_res = quantize_oklab_regions(image_srgb, max_colors=k_req, min_area_px=min_area_px)
+    routing: ProfileRoutingResult | None = None
+    if profile_config is None:
+        routing = SmartProfileRouter().route(image_srgb, profile=profile)
+        resolved_cfg = resolve_profile_config(
+            routing,
+            overrides={
+                "max_colors": k_req if k_req > 0 else None,
+                "min_area_px": min_area_px if (min_area_px and min_area_px > 0) else None,
+                "corner_angle_deg": corner_angle_deg,
+                "bezier_tolerance_px": bezier_tolerance_px,
+            },
+        )
+    else:
+        resolved_cfg = profile_config
+
+    q_res = quantize_oklab_regions(
+        image_srgb,
+        max_colors=k_req,
+        min_area_px=resolved_cfg.min_area_px,
+        profile_config=resolved_cfg,
+    )
     label_map = q_res.label_map
     palette_list = [tuple(int(c) for c in row) for row in q_res.palette_srgb]
     alpha_field = q_res.alpha_field
@@ -170,8 +202,9 @@ def run_planar_neural_refinement(
         field,
         alpha_field=alpha_field,
         oklab_L=oklab[..., 0],
-        corner_angle_deg=corner_angle_deg,
-        bezier_tolerance_px=bezier_tolerance_px,
+        corner_angle_deg=resolved_cfg.corner_angle_deg,
+        bezier_tolerance_px=resolved_cfg.bezier_tolerance_px,
+        allow_primitive_snap=resolved_cfg.allow_primitive_snap,
     )
     svg = export_planar_svg(graph, cfg)
     recon = rasterize_fn(svg, w, h)
@@ -183,7 +216,7 @@ def run_planar_neural_refinement(
         if governor.is_budget_exhausted():
             break
         next_map, extra_color, did_split = _split_worst_face(
-            label_map, graph, de_map, oklab, min_area_px=min_area_px
+            label_map, graph, de_map, oklab, min_area_px=resolved_cfg.min_area_px
         )
         if not did_split:
             break
@@ -197,8 +230,9 @@ def run_planar_neural_refinement(
             field,
             alpha_field=alpha_field,
             oklab_L=oklab[..., 0],
-            corner_angle_deg=corner_angle_deg,
-            bezier_tolerance_px=bezier_tolerance_px,
+            corner_angle_deg=resolved_cfg.corner_angle_deg,
+            bezier_tolerance_px=resolved_cfg.bezier_tolerance_px,
+            allow_primitive_snap=resolved_cfg.allow_primitive_snap,
         )
         svg = export_planar_svg(graph, cfg)
         recon = rasterize_fn(svg, w, h)
@@ -219,4 +253,6 @@ def run_planar_neural_refinement(
         total_tiles=total_tiles,
         mode=q_res.mode,
         snapped_primitives=snapped,
+        routing=routing,
+        profile_config=resolved_cfg,
     )

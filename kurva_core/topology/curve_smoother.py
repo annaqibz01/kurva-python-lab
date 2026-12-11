@@ -166,6 +166,7 @@ def smooth_and_fit_edge(
     h: int,
     corner_angle_deg: float = 115.0,
     bezier_tolerance_px: float = 0.60,
+    allow_primitive_snap: bool = True,
 ) -> int:
     """Apply 3-layer sub-pixel smoothing and G1 Bezier fitting to one SharedEdge."""
     pts = apply_subpixel_alpha_offset(edge.points, alpha_field, oklab_L, is_closed=edge.is_closed)
@@ -184,13 +185,21 @@ def smooth_and_fit_edge(
         )
         for c0, c1 in zip(rel_c[:-1], rel_c[1:]):
             if c1 > c0:
-                sub, sn = fit_subchain_recursive(shifted[c0 : c1 + 1], bezier_tolerance_px)
+                sub, sn = fit_subchain_recursive(
+                    shifted[c0 : c1 + 1],
+                    bezier_tolerance_px,
+                    allow_primitive_snap=allow_primitive_snap,
+                )
                 segs.extend(enforce_g1_joints(sub))
                 snapped += sn
     else:
         for c0, c1 in zip(corners[:-1], corners[1:]):
             if c1 > c0:
-                sub, sn = fit_subchain_recursive(smoothed[c0 : c1 + 1], bezier_tolerance_px)
+                sub, sn = fit_subchain_recursive(
+                    smoothed[c0 : c1 + 1],
+                    bezier_tolerance_px,
+                    allow_primitive_snap=allow_primitive_snap,
+                )
                 segs.extend(enforce_g1_joints(sub))
                 snapped += sn
     edge.points = smoothed
@@ -206,6 +215,7 @@ def smooth_planar_graph(
     field: np.ndarray | None = None,
     corner_angle_deg: float = 115.0,
     bezier_tolerance_px: float = 0.60,
+    allow_primitive_snap: bool = True,
 ) -> int:
     """Smooth every SharedEdge once so shared boundaries stay watertight."""
     total_snapped = 0
@@ -219,5 +229,6 @@ def smooth_planar_graph(
             h=graph.height,
             corner_angle_deg=corner_angle_deg,
             bezier_tolerance_px=bezier_tolerance_px,
+            allow_primitive_snap=allow_primitive_snap,
         )
     return total_snapped

@@ -31,30 +31,36 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-iters", type=int, default=2, help="Maximum closed-loop refinement iterations."
     )
     parser.add_argument(
+        "--profile",
+        choices=("auto", "logo", "line_art", "illustration", "photo"),
+        default="auto",
+        help="Vectorization profile preset or 'auto' for smart routing.",
+    )
+    parser.add_argument(
         "--max-colors",
         "--num-colors",
         type=int,
         default=0,
         dest="max_colors",
-        help="Strict core color count (0 = auto plateau mode capped at 32).",
+        help="Override core color count (0 = profile default).",
     )
     parser.add_argument(
         "--min-area",
         type=int,
-        default=8,
-        help="Minimum connected region area in pixels before speckle absorption.",
+        default=None,
+        help="Override minimum connected region area in pixels.",
     )
     parser.add_argument(
         "--corner-angle",
         type=float,
-        default=115.0,
-        help="Interior corner angle threshold in degrees for sharp corner locking.",
+        default=None,
+        help="Override interior corner angle threshold in degrees.",
     )
     parser.add_argument(
         "--bezier-tol",
         type=float,
-        default=0.60,
-        help="Sub-pixel cubic Bezier fitting tolerance in pixels.",
+        default=None,
+        help="Override sub-pixel cubic Bezier fitting tolerance in pixels.",
     )
     parser.add_argument(
         "--micro-stroke",
@@ -82,10 +88,14 @@ def format_summary_table(metrics: dict) -> str:
     dims = metrics["dimensions"]
     cfg = metrics["config"]
     name = Path(metrics["image"]).name
+    routing = metrics.get("routing", {})
+    prof_label = routing.get("selected_profile", hyb["mode"])
+    prof_conf = routing.get("confidence", 1.0)
+    prof_src = routing.get("source", "auto")
     lines = [
         f"Real Image A/B Evaluation: {name} ({dims['width']}x{dims['height']})",
-        f"Mode: {hyb['mode']} | Micro-stroke: {cfg['micro_stroke_width']:.2f}"
-        f" | Max-colors: {cfg['max_colors']}",
+        f"Profile: {prof_label} ({prof_src}, conf={prof_conf:.2f}) | "
+        f"Micro-stroke: {cfg['micro_stroke_width']:.2f} | Max-colors: {cfg['max_colors']}",
         "-" * 78,
         _row("Metric", "Baseline", "Hybrid v3", "Delta"),
         "-" * 78,
@@ -146,6 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         budget_ms=args.budget_ms,
         saliency_threshold=args.saliency_threshold,
         max_iters=args.max_iters,
+        profile=args.profile,
         micro_stroke_width=micro_stroke,
         max_colors=args.max_colors,
         min_area_px=args.min_area,
