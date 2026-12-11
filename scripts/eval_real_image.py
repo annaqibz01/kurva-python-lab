@@ -63,6 +63,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override sub-pixel cubic Bezier fitting tolerance in pixels.",
     )
     parser.add_argument(
+        "--psf-sigma",
+        type=float,
+        default=None,
+        help="Override Gaussian PSF blur sigma in pixels.",
+    )
+    parser.add_argument(
+        "--elastica-weight",
+        type=float,
+        default=None,
+        help="Override elastica curvature penalty lambda1.",
+    )
+    parser.add_argument(
         "--micro-stroke",
         type=float,
         default=0.35,
@@ -162,6 +174,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_area_px=args.min_area,
         corner_angle_deg=args.corner_angle,
         bezier_tolerance_px=args.bezier_tol,
+        psf_sigma=args.psf_sigma,
+        elastica_weight=args.elastica_weight,
     )
     print(format_summary_table(metrics))
     return 0
