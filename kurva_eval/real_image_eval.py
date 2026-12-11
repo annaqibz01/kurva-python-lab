@@ -56,6 +56,8 @@ def run_ab_evaluation(
     min_area_px: int | None = None,
     corner_angle_deg: float | None = None,
     bezier_tolerance_px: float | None = None,
+    psf_sigma: float | None = None,
+    elastica_weight: float | None = None,
     provider: OnnxHybridProvider | None = None,
 ) -> dict[str, Any]:
     """Run closed-loop A/B evaluation on a real raster image and write artifacts."""
@@ -93,6 +95,8 @@ def run_ab_evaluation(
         min_area_px=min_area_px,
         corner_angle_deg=corner_angle_deg,
         bezier_tolerance_px=bezier_tolerance_px,
+        psf_sigma=psf_sigma,
+        elastica_weight=elastica_weight,
         export_config=SvgExportConfig(micro_stroke_width=micro_stroke_width),
     )
     hybrid_ms = (time.perf_counter() - t1) * 1000.0

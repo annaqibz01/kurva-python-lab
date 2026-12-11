@@ -28,6 +28,11 @@ class VectorProfileConfig:
     corner_angle_deg: float
     bezier_tolerance_px: float
     allow_primitive_snap: bool
+    psf_sigma: float = 0.55
+    elastica_lambda1: float = 0.08
+    elastica_lambda2: float = 0.04
+    corner_penalty_beta: float = 0.025
+    photo_contrast_threshold: float = 0.12
 
 
 PROFILE_PRESETS: dict[ResolvedProfileName, VectorProfileConfig] = {
@@ -44,6 +49,11 @@ PROFILE_PRESETS: dict[ResolvedProfileName, VectorProfileConfig] = {
         corner_angle_deg=115.0,
         bezier_tolerance_px=0.55,
         allow_primitive_snap=True,
+        psf_sigma=0.55,
+        elastica_lambda1=0.08,
+        elastica_lambda2=0.04,
+        corner_penalty_beta=0.025,
+        photo_contrast_threshold=0.12,
     ),
     "line_art": VectorProfileConfig(
         name="line_art",
@@ -58,6 +68,11 @@ PROFILE_PRESETS: dict[ResolvedProfileName, VectorProfileConfig] = {
         corner_angle_deg=110.0,
         bezier_tolerance_px=0.50,
         allow_primitive_snap=True,
+        psf_sigma=0.50,
+        elastica_lambda1=0.06,
+        elastica_lambda2=0.03,
+        corner_penalty_beta=0.020,
+        photo_contrast_threshold=0.12,
     ),
     "illustration": VectorProfileConfig(
         name="illustration",
@@ -72,6 +87,11 @@ PROFILE_PRESETS: dict[ResolvedProfileName, VectorProfileConfig] = {
         corner_angle_deg=120.0,
         bezier_tolerance_px=0.65,
         allow_primitive_snap=False,
+        psf_sigma=0.55,
+        elastica_lambda1=0.10,
+        elastica_lambda2=0.05,
+        corner_penalty_beta=0.035,
+        photo_contrast_threshold=0.12,
     ),
     "photo": VectorProfileConfig(
         name="photo",
@@ -86,6 +106,11 @@ PROFILE_PRESETS: dict[ResolvedProfileName, VectorProfileConfig] = {
         corner_angle_deg=135.0,
         bezier_tolerance_px=0.75,
         allow_primitive_snap=False,
+        psf_sigma=0.55,
+        elastica_lambda1=0.12,
+        elastica_lambda2=0.06,
+        corner_penalty_beta=0.045,
+        photo_contrast_threshold=0.12,
     ),
 }
 
