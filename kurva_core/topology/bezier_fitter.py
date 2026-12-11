@@ -87,22 +87,30 @@ def _fit_circle_guarded(pts: np.ndarray, tol: float = 0.15) -> list[BezierSegmen
 
 
 def fit_subchain_recursive(
-    pts: np.ndarray, tol: float, depth: int = 0
+    pts: np.ndarray,
+    tol: float,
+    depth: int = 0,
+    allow_primitive_snap: bool = True,
 ) -> tuple[list[BezierSegment], int]:
     """Fit guarded line/circle primitives or recursive cubic Beziers within tol."""
-    if len(pts) <= 2 or _fit_line_guarded(pts, 0.15):
+    if len(pts) <= 2 or (allow_primitive_snap and _fit_line_guarded(pts, 0.15)):
         p0, p3 = pts[0], pts[-1]
         q0, q3 = (float(p0[0]), float(p0[1])), (float(p3[0]), float(p3[1]))
         return [BezierSegment(q0, q0, q3, q3, True)], int(len(pts) > 2)
-    arc = _fit_circle_guarded(pts, 0.15)
-    if arc is not None:
-        return arc, 1
+    if allow_primitive_snap:
+        arc = _fit_circle_guarded(pts, 0.15)
+        if arc is not None:
+            return arc, 1
     seg, err, split = _fit_cubic_single(pts)
     if err <= tol or depth >= 4 or len(pts) < 5:
         return [seg], 0
     split = max(2, min(len(pts) - 3, split))
-    l_segs, l_snap = fit_subchain_recursive(pts[: split + 1], tol, depth + 1)
-    r_segs, r_snap = fit_subchain_recursive(pts[split:], tol, depth + 1)
+    l_segs, l_snap = fit_subchain_recursive(
+        pts[: split + 1], tol, depth + 1, allow_primitive_snap=allow_primitive_snap
+    )
+    r_segs, r_snap = fit_subchain_recursive(
+        pts[split:], tol, depth + 1, allow_primitive_snap=allow_primitive_snap
+    )
     return l_segs + r_segs, l_snap + r_snap
 
 
