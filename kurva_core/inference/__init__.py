@@ -1,40 +1,51 @@
-"""Phase 4 hybrid ONNX inference, sparse tiling, Oklab refinement, and budget control."""
+"""Inference package: Presets, 20f profile router, and Oklab palette finder."""
 
 from __future__ import annotations
 
-from kurva_core.inference.budget_governor import AnytimeBudgetGovernor, BudgetReport
-from kurva_core.inference.oklab_refiner import (
-    OklabResidualRefiner,
-    RefinementResult,
-    ResidualTile,
-    compute_oklab_delta_e_map,
+from kurva_core.inference.oklab_quantizer import (
+    PaletteResult,
+    detect_histogram_peaks,
+    extract_62_palette_features,
+    quantize_image_oklab,
+    quantize_oklab_regions,
+    select_optimal_k,
 )
-from kurva_core.inference.onnx_provider import (
-    OnnxHybridProvider,
-    OnnxRunner,
-    normalize_input_batch,
-    validate_manifest,
+from kurva_core.inference.profile_presets import (
+    PRESET_NAMES,
+    PRESETS,
+    EngineParameters,
+    OptimizerPhaseSettings,
+    apply_custom_sliders,
+    get_preset_by_index,
+    get_profile_preset,
+    resolve_profile_config,
 )
-from kurva_core.inference.sparse_tiling import (
-    DualResolutionSparseTiler,
-    SparseTilingResult,
-    TileBox,
-    hann_window_2d,
+from kurva_core.inference.profile_router import (
+    OnnxProfileDetector,
+    ProfileClassification,
+    SmartProfileRouter,
+    classify_image_profile,
+    extract_20_profile_features,
 )
 
 __all__ = [
-    "AnytimeBudgetGovernor",
-    "BudgetReport",
-    "DualResolutionSparseTiler",
-    "OklabResidualRefiner",
-    "OnnxHybridProvider",
-    "OnnxRunner",
-    "RefinementResult",
-    "ResidualTile",
-    "SparseTilingResult",
-    "TileBox",
-    "compute_oklab_delta_e_map",
-    "hann_window_2d",
-    "normalize_input_batch",
-    "validate_manifest",
+    "EngineParameters",
+    "OnnxProfileDetector",
+    "OptimizerPhaseSettings",
+    "PRESETS",
+    "PRESET_NAMES",
+    "PaletteResult",
+    "ProfileClassification",
+    "SmartProfileRouter",
+    "apply_custom_sliders",
+    "classify_image_profile",
+    "detect_histogram_peaks",
+    "extract_20_profile_features",
+    "extract_62_palette_features",
+    "get_preset_by_index",
+    "get_profile_preset",
+    "quantize_image_oklab",
+    "quantize_oklab_regions",
+    "resolve_profile_config",
+    "select_optimal_k",
 ]

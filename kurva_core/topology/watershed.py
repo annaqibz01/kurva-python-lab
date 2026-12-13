@@ -1,127 +1,261 @@
-"""Step 2A: Field-guided marker-controlled watershed and wire-stroke extraction."""
+"""Stage 2 Segmenter & PixelSegmenter: QuadTree pre-segmentation, Potts merging, and topology guards."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import heapq
+import math
 
 import numpy as np
-from scipy.ndimage import label, maximum_filter, watershed_ift
+from numpy.typing import NDArray
 
-from kurva_core.fields.schema import UDF_TRUNCATION_PX
+from kurva_core.color.spaces import linear_rgb_to_oklab, srgb_to_linear
+from kurva_core.inference.profile_presets import EngineParameters
 
-
-@dataclass(frozen=True, slots=True)
-class WatershedResult:
-    """Output of Stage 2A field-guided watershed and thin-stroke extraction."""
-
-    labels: np.ndarray
-    junction_nodes: list[tuple[float, float, str]]
-    wire_polylines: list[list[tuple[float, float]]]
+FloatArray = NDArray[np.float64]
+IntArray = NDArray[np.int32]
 
 
-def _extract_junction_nodes(
-    prob_c0: np.ndarray,
-    prob_junc: np.ndarray,
-    c0_thresh: float = 0.55,
-    junc_thresh: float = 0.45,
-) -> list[tuple[float, float, str]]:
-    """Extract local-maximum C0 corners and degree>=3 junction anchors."""
-    nodes: list[tuple[float, float, str]] = []
-    j_max = (prob_junc >= junc_thresh) & (prob_junc >= maximum_filter(prob_junc, size=5))
-    ys, xs = np.where(j_max)
-    for y, x in zip(ys.tolist(), xs.tolist()):
-        nodes.append((float(x) + 0.5, float(y) + 0.5, "junc_deg3"))
+def quadtree_presegment(image_f: FloatArray, lambda_pre: float, max_block: int = 16) -> IntArray:
+    """Recursively split image into uniform blocks up to max_block x max_block when variance <= lambda_pre."""
+    h, w = image_f.shape[:2]
+    labels = np.full((h, w), -1, dtype=np.int32)
+    next_id = 0
 
-    c_max = (prob_c0 >= c0_thresh) & (prob_c0 >= maximum_filter(prob_c0, size=5)) & (~j_max)
-    cys, cxs = np.where(c_max)
-    for y, x in zip(cys.tolist(), cxs.tolist()):
-        nodes.append((float(x) + 0.5, float(y) + 0.5, "c0"))
-    return nodes
+    def split(y0: int, y1: int, x0: int, x1: int) -> None:
+        nonlocal next_id
+        bh, bw = y1 - y0, x1 - x0
+        if bh <= 0 or bw <= 0:
+            return
+        if bh == 1 and bw == 1:
+            labels[y0, x0] = next_id
+            next_id += 1
+            return
+        patch = image_f[y0:y1, x0:x1]
+        if bh <= max_block and bw <= max_block:
+            var = float(np.sum(np.var(patch, axis=(0, 1))))
+            if var <= lambda_pre:
+                labels[y0:y1, x0:x1] = next_id
+                next_id += 1
+                return
+        if bh >= bw and bh > 1:
+            ym = y0 + bh // 2
+            split(y0, ym, x0, x1)
+            split(ym, y1, x0, x1)
+        elif bw > 1:
+            xm = x0 + bw // 2
+            split(y0, y1, x0, xm)
+            split(y0, y1, xm, x1)
+
+    split(0, h, 0, w)
+    return labels
 
 
-def _trace_wire_polylines(
-    usm: np.ndarray,
-    alpha_edge: np.ndarray,
-    udf: np.ndarray,
-    basin_mask: np.ndarray,
-) -> list[list[tuple[float, float]]]:
-    """Trace open centerline polylines for thin strokes lacking an enclosed basin."""
-    thin_mask = (usm >= 0.45) & (alpha_edge >= 0.35) & (udf <= 0.75) & (~basin_mask)
-    if not np.any(thin_mask):
-        return []
+def compute_merge_metric(
+    s1: FloatArray,
+    n1: int,
+    s2: FloatArray,
+    n2: int,
+    size_penalty_weight: float = 0.0,
+    size_penalty_power: float = 1.0,
+) -> float:
+    """Compute Potts merge cost delta_E(s1, s2) with optional size penalty."""
+    n_tot = n1 + n2
+    s_tot = s1 + s2
+    ward = (
+        float(np.dot(s1, s1)) / max(n1, 1)
+        + float(np.dot(s2, s2)) / max(n2, 1)
+        - float(np.dot(s_tot, s_tot)) / max(n_tot, 1)
+    )
+    if size_penalty_weight == 0.0:
+        return ward
+    p = size_penalty_power
+    pen = size_penalty_weight * ((n1 ** -p) + (n2 ** -p) - (n_tot ** -p))
+    return ward - pen
 
-    comp_labels, num_comp = label(thin_mask, structure=np.ones((3, 3), dtype=np.int32))
-    polylines: list[list[tuple[float, float]]] = []
-    h, w = thin_mask.shape
-    for cid in range(1, num_comp + 1):
-        pts_yx = np.argwhere(comp_labels == cid)
-        if pts_yx.shape[0] < 3:
-            continue
-        # Order pixels greedily along nearest neighbor from an endpoint
-        coord_set = {(int(y), int(x)) for y, x in pts_yx}
-        start = min(
-            coord_set,
-            key=lambda p: sum(
-                (p[0] + dy, p[1] + dx) in coord_set
-                for dy in (-1, 0, 1)
-                for dx in (-1, 0, 1)
-                if (dy, dx) != (0, 0)
-            ),
+
+def would_change_topology(labels: IntArray, y: int, x: int, new_label: int) -> bool:
+    """Check if changing (y, x) to new_label disconnects its 8-neighborhood."""
+    h, w = labels.shape
+    old_label = int(labels[y, x])
+    if old_label == new_label:
+        return False
+    ring: list[bool] = []
+    offsets = ((-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1))
+    for dy, dx in offsets:
+        ny, nx = y + dy, x + dx
+        ring.append(0 <= ny < h and 0 <= nx < w and int(labels[ny, nx]) == old_label)
+    transitions = sum(1 for i in range(8) if ring[i] != ring[(i + 1) % 8])
+    return transitions > 2
+
+
+def swap_would_change_topology(labels: IntArray, y1: int, x1: int, y2: int, x2: int) -> bool:
+    """Check if swapping labels at (y1, x1) and (y2, x2) alters local topology."""
+    l1, l2 = int(labels[y1, x1]), int(labels[y2, x2])
+    if l1 == l2:
+        return False
+    if would_change_topology(labels, y1, x1, l2):
+        return True
+    labels[y1, x1] = l2
+    changed = would_change_topology(labels, y2, x2, l1)
+    labels[y1, x1] = l1
+    return changed
+
+
+def _perform_diagonal_extrusions(labels: IntArray, image_oklab: FloatArray) -> None:
+    """Break checkerboard diagonal corners when safe for topology."""
+    h, w = labels.shape
+    for y in range(h - 1):
+        for x in range(w - 1):
+            a, b = int(labels[y, x]), int(labels[y, x + 1])
+            c, d = int(labels[y + 1, x]), int(labels[y + 1, x + 1])
+            if a == d and b == c and a != b:
+                diff_ad = float(np.sum((image_oklab[y, x] - image_oklab[y + 1, x + 1]) ** 2))
+                diff_bc = float(np.sum((image_oklab[y, x + 1] - image_oklab[y + 1, x]) ** 2))
+                if diff_bc < diff_ad and not would_change_topology(labels, y, x, b):
+                    labels[y, x] = b
+
+
+def segment_pixels_potts(
+    image_f: FloatArray,
+    params: EngineParameters,
+    palette_labels: IntArray | None = None,
+) -> IntArray:
+    """Run Stage 2 QuadTree + geometric-lambda Potts merging + min_num_pixels + palette snapping."""
+    h, w = image_f.shape[:2]
+    rgb = np.clip(image_f[..., :3], 0.0, 1.0)
+    oklab = linear_rgb_to_oklab(srgb_to_linear(rgb))
+
+    labels = quadtree_presegment(oklab, params.lambda_pre) if palette_labels is None else palette_labels.copy()
+    labels, sums, counts = _relabel_contiguous(labels, oklab)
+
+    n_iter = max(1, params.max_iterations)
+    rise = max(1e-6, n_iter * params.rise_fraction)
+    ratio = max(1e-9, params.lambda_final / max(params.lambda_initial, 1e-12))
+    gamma = math.exp(math.log(ratio) / rise)
+    lam = params.lambda_initial
+
+    parent = list(range(len(counts)))
+
+    def find(u: int) -> int:
+        while parent[u] != u:
+            parent[u] = parent[parent[u]]
+            u = parent[u]
+        return u
+
+    edges = _adjacent_pairs(labels)
+    heap: list[tuple[float, int, int]] = []
+    for u, v in edges:
+        cost = compute_merge_metric(
+            sums[u], counts[u], sums[v], counts[v], params.size_penalty_weight, params.size_penalty_power
         )
-        ordered: list[tuple[float, float]] = []
-        curr = start
-        while coord_set:
-            coord_set.remove(curr)
-            ordered.append((float(curr[1]) + 0.5, float(curr[0]) + 0.5))
-            cy, cx = curr
-            nxt = None
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    if dy == 0 and dx == 0:
-                        continue
-                    cand = (cy + dy, cx + dx)
-                    if 0 <= cand[0] < h and 0 <= cand[1] < w and cand in coord_set:
-                        nxt = cand
-                        break
-                if nxt is not None:
-                    break
-            if nxt is None:
-                break
-            curr = nxt
-        if len(ordered) >= 3:
-            polylines.append(ordered)
-    return polylines
+        heapq.heappush(heap, (cost, u, v))
+
+    for it in range(n_iter):
+        merged_any = False
+        requeue: list[tuple[float, int, int]] = []
+        while heap and heap[0][0] < lam:
+            cost, u, v = heapq.heappop(heap)
+            ru, rv = find(u), find(v)
+            if ru == rv:
+                continue
+            cur_cost = compute_merge_metric(
+                sums[ru], counts[ru], sums[rv], counts[rv], params.size_penalty_weight, params.size_penalty_power
+            )
+            if cur_cost >= lam:
+                requeue.append((cur_cost, ru, rv))
+                continue
+            if counts[ru] < counts[rv]:
+                ru, rv = rv, ru
+            parent[rv] = ru
+            sums[ru] = sums[ru] + sums[rv]
+            counts[ru] += counts[rv]
+            counts[rv] = 0
+            merged_any = True
+        for item in requeue:
+            heapq.heappush(heap, item)
+        lam = min(params.lambda_final, lam * gamma)
+        if not merged_any and lam >= params.lambda_final:
+            break
+
+    lut = np.array([find(i) for i in range(len(parent))], dtype=np.int32)
+    labels = lut[labels]
+    labels, sums, counts = _relabel_contiguous(labels, oklab)
+
+    if params.min_num_pixels > 0:
+        labels = _enforce_min_pixels(labels, sums, counts, params.min_num_pixels)
+        labels, sums, counts = _relabel_contiguous(labels, oklab)
+
+    if params.use_over_seg_diag_extr:
+        _perform_diagonal_extrusions(labels, oklab)
+
+    if params.color_cluster_margin > 0.0:
+        labels = _snap_small_segments(labels, sums, counts, params.color_cluster_margin)
+        labels, _, _ = _relabel_contiguous(labels, oklab)
+
+    return labels
 
 
-def run_field_guided_watershed(
-    field: np.ndarray,
-    basin_udf_thresh: float = 0.75,
-) -> WatershedResult:
-    """Run marker-controlled watershed on -U(x) with junction and wire extraction."""
-    udf = field[..., 0].astype(np.float64)
-    prob_c0 = field[..., 5].astype(np.float64)
-    prob_junc = field[..., 6].astype(np.float64)
-    usm = field[..., 8].astype(np.float64)
-    alpha_edge = field[..., 9].astype(np.float64)
-
-    # Interior seeds: pixels safely away from UDF=0 ridges
-    seeds_mask = (udf >= basin_udf_thresh) & (alpha_edge < 0.35)
-    if not np.any(seeds_mask):
-        seeds_mask = udf >= 0.35
-
-    markers, num_markers = label(seeds_mask)
-    if num_markers == 0:
-        markers = np.ones(udf.shape, dtype=np.int32)
-        labels = markers
-    else:
-        # watershed_ift floods lowest cost first: invert UDF so interiors flood to ridges
-        cost = np.clip((UDF_TRUNCATION_PX - udf) * 1000.0, 0.0, 65535.0).astype(np.uint16)
-        labels = watershed_ift(cost, markers.astype(np.int32))
-        labels = np.maximum(labels, 1).astype(np.int32)
-
-    junctions = _extract_junction_nodes(prob_c0, prob_junc)
-    wires = _trace_wire_polylines(usm, alpha_edge, udf, seeds_mask)
-    return WatershedResult(labels=labels, junction_nodes=junctions, wire_polylines=wires)
+def _relabel_contiguous(labels: IntArray, feat: FloatArray) -> tuple[IntArray, FloatArray, list[int]]:
+    unique_ids, inv = np.unique(labels, return_inverse=True)
+    n = len(unique_ids)
+    relabeled = inv.reshape(labels.shape).astype(np.int32)
+    flat_feat = feat.reshape(-1, feat.shape[-1])
+    flat_lbl = relabeled.ravel()
+    counts = np.bincount(flat_lbl, minlength=n).tolist()
+    sums = np.zeros((n, feat.shape[-1]), dtype=np.float64)
+    for c in range(feat.shape[-1]):
+        sums[:, c] = np.bincount(flat_lbl, weights=flat_feat[:, c], minlength=n)
+    return relabeled, sums, counts
 
 
-__all__ = ["WatershedResult", "run_field_guided_watershed"]
+def _adjacent_pairs(labels: IntArray) -> set[tuple[int, int]]:
+    pairs: set[tuple[int, int]] = set()
+    h_diff = labels[:, 1:] != labels[:, :-1]
+    if np.any(h_diff):
+        a = labels[:, :-1][h_diff]
+        b = labels[:, 1:][h_diff]
+        for u, v in zip(a.tolist(), b.tolist()):
+            pairs.add((u, v) if u < v else (v, u))
+    v_diff = labels[1:, :] != labels[:-1, :]
+    if np.any(v_diff):
+        a = labels[:-1, :][v_diff]
+        b = labels[1:, :][v_diff]
+        for u, v in zip(a.tolist(), b.tolist()):
+            pairs.add((u, v) if u < v else (v, u))
+    return pairs
+
+
+def _enforce_min_pixels(labels: IntArray, sums: FloatArray, counts: list[int], min_px: int) -> IntArray:
+    n = len(counts)
+    adj: list[set[int]] = [set() for _ in range(n)]
+    for u, v in _adjacent_pairs(labels):
+        adj[u].add(v)
+        adj[v].add(u)
+    lut = list(range(n))
+    for i in range(n):
+        if counts[i] >= min_px or not adj[i]:
+            continue
+        mean_i = sums[i] / max(counts[i], 1)
+        best_nb = min(
+            (nb for nb in adj[i] if lut[nb] != i),
+            key=lambda nb: float(np.sum((mean_i - sums[lut[nb]] / max(counts[lut[nb]], 1)) ** 2)),
+            default=-1,
+        )
+        if best_nb >= 0:
+            lut[i] = lut[best_nb]
+    return np.array(lut, dtype=np.int32)[labels]
+
+
+def _snap_small_segments(labels: IntArray, sums: FloatArray, counts: list[int], margin: float) -> IntArray:
+    large = [i for i, c in enumerate(counts) if c >= 10]
+    if not large:
+        return labels
+    means = sums / np.maximum(np.array(counts, dtype=np.float64)[:, None], 1.0)
+    lut = list(range(len(counts)))
+    for i, c in enumerate(counts):
+        if c >= 10:
+            continue
+        best_l = min(large, key=lambda j: float(np.linalg.norm(means[i] - means[j])))
+        if float(np.linalg.norm(means[i] - means[best_l])) < margin:
+            lut[i] = best_l
+    return np.array(lut, dtype=np.int32)[labels]

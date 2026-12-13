@@ -1,250 +1,191 @@
-"""Step 2C: Canonical planar Doubly-Connected Edge List (DCEL) with SHA-256 hash."""
+"""Stage 4 BoundaryTracer: Lattice node enumeration, contour tracing, and 6-pattern decimation."""
 
 from __future__ import annotations
 
-import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from kurva_core.topology.predicates import orient2d, polygon_signed_area, snap_point
-from kurva_core.topology.regions import MergedRegions
+import numpy as np
+from numpy.typing import NDArray
 
+from kurva_core.topology.regions import (
+    NODE_FLAG_DELETED,
+    NODE_FLAG_LOCKED,
+    NODE_TYPE_BRANCH_OR_PUNCTURED,
+    ContourElement,
+    Node,
+    Region,
+    build_merged_regions,
+    shoelace_area,
+)
 
-@dataclass(slots=True)
-class Vertex:
-    """Planar vertex snapped to 1/256 px grid; degree >= 3 or C0 corners are locked."""
+IntArray = NDArray[np.int32]
 
-    vid: int
-    x: float
-    y: float
-    locked: bool = False
-    kind: str = "regular"
-
-
-@dataclass(slots=True)
-class HalfEdge:
-    """Directed half-edge with twin pairing, boundary chain, and face reference."""
-
-    hid: int
-    origin: int
-    twin: int = -1
-    next_he: int = -1
-    prev_he: int = -1
-    face: int = 0
-    points: list[tuple[float, float]] = field(default_factory=list)
-    is_wire: bool = False
+# 6 periodic turn-bit decimation patterns: (input_bits, keep_mask)
+STAIRCASE_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("00000", "100100"),
+    ("010101010", "1001001001"),
+    ("010010010", "1001001001"),
+    ("1000100010001", "10000100100001"),
+    ("0010000100", "10000100001"),
+    ("0101001010", "00010000100"),
+)
 
 
-@dataclass(slots=True)
-class Face:
-    """Planar face bounded by an outer half-edge cycle and optional hole cycles."""
+@dataclass
+class BoundaryGraph:
+    """Planar topological graph with continuous corner Nodes and oriented Regions."""
 
-    fid: int
-    outer_he: int = -1
-    oklab_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    area: float = 0.0
-    is_exterior: bool = False
+    width: int
+    height: int
+    nodes: list[Node]
+    regions: list[Region]
 
 
-class DCEL:
-    """Canonical planar Doubly-Connected Edge List DCEL = (V, H, F)."""
+def _turn_bit(p_prev: tuple[float, float], p_curr: tuple[float, float], p_next: tuple[float, float]) -> str:
+    dx1, dy1 = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+    dx2, dy2 = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+    cross = dx1 * dy2 - dy1 * dx2
+    return "0" if abs(cross) < 1e-9 else "1"
 
-    def __init__(self) -> None:
-        self.vertices: dict[int, Vertex] = {}
-        self.half_edges: dict[int, HalfEdge] = {}
-        self.faces: dict[int, Face] = {}
-        self._coord_to_vid: dict[tuple[float, float], int] = {}
 
-    def get_or_create_vertex(
-        self, x: float, y: float, locked: bool = False, kind: str = "regular"
-    ) -> Vertex:
-        sx, sy = snap_point(x, y)
-        key = (sx, sy)
-        if key in self._coord_to_vid:
-            v = self.vertices[self._coord_to_vid[key]]
-            if locked:
-                v.locked = True
-                v.kind = kind
-            return v
-        vid = len(self.vertices)
-        v = Vertex(vid=vid, x=sx, y=sy, locked=locked, kind=kind)
-        self.vertices[vid] = v
-        self._coord_to_vid[key] = vid
-        return v
+def pattern_match(turn_bits: str, start: int) -> tuple[int, str] | None:
+    """Match turn_bits[start:] against the 6 embedded staircase patterns."""
+    n = len(turn_bits)
+    for pat_in, keep_mask in STAIRCASE_PATTERNS:
+        L = len(pat_in)
+        if start + L <= n and turn_bits[start : start + L] == pat_in:
+            return L, keep_mask
+    return None
 
-    def add_edge_pair(
-        self,
-        points: list[tuple[float, float]],
-        face_left: int,
-        face_right: int,
-        is_wire: bool = False,
-    ) -> tuple[HalfEdge, HalfEdge]:
-        snapped = [snap_point(px, py) for px, py in points]
-        v_start = self.get_or_create_vertex(*snapped[0])
-        v_end = self.get_or_create_vertex(*snapped[-1])
-        h_fwd_id = len(self.half_edges)
-        h_rev_id = h_fwd_id + 1
-        h_fwd = HalfEdge(
-            h_fwd_id, v_start.vid, h_rev_id, face=face_left, points=snapped, is_wire=is_wire
-        )
-        h_rev = HalfEdge(
-            h_rev_id, v_end.vid, h_fwd_id, face=face_right,
-            points=list(reversed(snapped)), is_wire=is_wire,
-        )
-        self.half_edges[h_fwd_id] = h_fwd
-        self.half_edges[h_rev_id] = h_rev
-        return h_fwd, h_rev
 
-    def lock_high_degree_and_junctions(
-        self, junction_nodes: list[tuple[float, float, str]], radius: float = 1.5
-    ) -> None:
-        """Lock all vertices of degree >= 3 and those near verified C0/junction nodes."""
-        deg: dict[int, int] = {vid: 0 for vid in self.vertices}
-        for he in self.half_edges.values():
-            deg[he.origin] = deg.get(he.origin, 0) + 1
-        # Each undirected edge contributes 2 half-edges per incident vertex pair
-        for vid, count in deg.items():
-            if count >= 3:
-                self.vertices[vid].locked = True
-                self.vertices[vid].kind = "junc_deg3"
+def remove_redundant_nodes(graph: BoundaryGraph) -> None:
+    """Mark redundant staircase interior nodes deleted (flags |= 0x40) while keeping anchors/branches."""
+    for region in graph.regions:
+        ces = region.contour_elements
+        m = len(ces)
+        if m < 6:
+            continue
+        pts = [(graph.nodes[ce.node_idx].x, graph.nodes[ce.node_idx].y) for ce in ces]
+        bits = "".join(_turn_bit(pts[(i - 1) % m], pts[i], pts[(i + 1) % m]) for i in range(m))
+        keep = [True] * m
+        i = 0
+        while i < m:
+            nd = graph.nodes[ces[i].node_idx]
+            if nd.is_locked or nd.is_branch_or_punctured:
+                i += 1
+                continue
+            matched = pattern_match(bits, i)
+            if matched is None:
+                i += 1
+                continue
+            L, mask = matched
+            for k_idx, ch in enumerate(mask):
+                pos = (i + k_idx) % m
+                target_nd = graph.nodes[ces[pos].node_idx]
+                if ch == "0" and not target_nd.is_locked and not target_nd.is_branch_or_punctured:
+                    keep[pos] = False
+            i += L
 
-        r2 = radius * radius
-        for jx, jy, jkind in junction_nodes:
-            best_v: Vertex | None = None
-            best_d2 = r2
-            for v in self.vertices.values():
-                d2 = (v.x - jx) ** 2 + (v.y - jy) ** 2
-                if d2 <= best_d2:
-                    best_d2 = d2
-                    best_v = v
-            if best_v is not None:
-                best_v.locked = True
-                best_v.kind = jkind
+        kept_ces: list[ContourElement] = []
+        for idx, ce in enumerate(ces):
+            if keep[idx]:
+                kept_ces.append(ce)
+            else:
+                graph.nodes[ce.node_idx].flags |= NODE_FLAG_DELETED
+        if len(kept_ces) >= 3:
+            region.contour_elements = kept_ces
+            region.contour_node_ids = [ce.node_idx for ce in kept_ces]
 
-    def validate_face_ccw(self, fid: int) -> bool:
-        """Validate non-degenerate CCW orientation using Shewchuk orient2d."""
-        face = self.faces[fid]
-        if face.is_exterior or face.outer_he < 0:
-            return True
-        pts = self.face_polygon(fid)
-        if len(pts) < 3:
-            return False
-        area = polygon_signed_area(pts)
-        if abs(area) < 1e-9:
-            return False
-        # Verify local convexity at bottom-most, left-most vertex via exact orient2d
-        idx = min(range(len(pts)), key=lambda i: (pts[i][1], pts[i][0]))
-        a = pts[(idx - 1) % len(pts)]
-        b = pts[idx]
-        c = pts[(idx + 1) % len(pts)]
-        return orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) >= 0.0 and area > 0.0
 
-    def face_polygon(self, fid: int) -> list[tuple[float, float]]:
-        """Reconstruct ordered boundary points for face `fid`."""
-        face = self.faces[fid]
-        if face.outer_he < 0:
-            return []
-        pts: list[tuple[float, float]] = []
-        start = face.outer_he
+def trace_boundary_graph(
+    label_map: IntArray,
+    image_f: NDArray[np.float64],
+    decimate: bool = True,
+) -> BoundaryGraph:
+    """Enumerate lattice boundary nodes, trace closed region contours, and decimate staircases."""
+    h, w = label_map.shape
+    regions = build_merged_regions(label_map, image_f)
+    reg_by_id = {r.region_id: r for r in regions}
+
+    node_map: dict[tuple[int, int], int] = {}
+    nodes: list[Node] = []
+
+    def get_node(ix: int, iy: int) -> int:
+        key = (ix, iy)
+        if key in node_map:
+            return node_map[key]
+        idx = len(nodes)
+        is_border = ix == 0 or ix == w or iy == 0 or iy == h
+        flags = NODE_FLAG_LOCKED if is_border else 0
+        nodes.append(Node(x=float(ix), y=float(iy), init_x=float(ix), init_y=float(iy), index=idx, flags=flags))
+        node_map[key] = idx
+        return idx
+
+    # Collect directed boundary edges per region (CCW in pixel-corner coords: y-down -> interior on left)
+    dir_edges_by_reg: dict[int, dict[tuple[int, int], list[tuple[tuple[int, int], int]]]] = {
+        r.region_id: {} for r in regions
+    }
+    for y in range(h):
+        for x in range(w):
+            rid = int(label_map[y, x])
+            # Top edge: (x, y) -> (x+1, y) if top neighbor != rid
+            if y == 0 or int(label_map[y - 1, x]) != rid:
+                adj = -1 if y == 0 else int(label_map[y - 1, x])
+                dir_edges_by_reg[rid].setdefault((x, y), []).append(((x + 1, y), adj))
+            # Right edge: (x+1, y) -> (x+1, y+1)
+            if x == w - 1 or int(label_map[y, x + 1]) != rid:
+                adj = -1 if x == w - 1 else int(label_map[y, x + 1])
+                dir_edges_by_reg[rid].setdefault((x + 1, y), []).append(((x + 1, y + 1), adj))
+            # Bottom edge: (x+1, y+1) -> (x, y+1)
+            if y == h - 1 or int(label_map[y + 1, x]) != rid:
+                adj = -1 if y == h - 1 else int(label_map[y + 1, x])
+                dir_edges_by_reg[rid].setdefault((x + 1, y + 1), []).append(((x, y + 1), adj))
+            # Left edge: (x, y+1) -> (x, y)
+            if x == 0 or int(label_map[y, x - 1]) != rid:
+                adj = -1 if x == 0 else int(label_map[y, x - 1])
+                dir_edges_by_reg[rid].setdefault((x, y + 1), []).append(((x, y), adj))
+
+    vertex_regions: dict[int, set[int]] = {}
+    for rid, edge_dict in dir_edges_by_reg.items():
+        reg = reg_by_id[rid]
+        if not edge_dict:
+            continue
+        start = min(edge_dict.keys())
         curr = start
-        visited: set[int] = set()
-        while curr >= 0 and curr not in visited:
-            visited.add(curr)
-            he = self.half_edges[curr]
-            pts.extend(he.points[:-1])
-            curr = he.next_he
+        loop_ces: list[ContourElement] = []
+        visited_steps = 0
+        max_steps = sum(len(v) for v in edge_dict.values()) + 2
+        while visited_steps < max_steps:
+            cands = edge_dict.get(curr)
+            if not cands:
+                break
+            nxt, adj = cands.pop(0)
+            n_idx = get_node(curr[0], curr[1])
+            loop_ces.append(ContourElement(node_idx=n_idx, adjacent_region_idx=adj, flags=0))
+            vertex_regions.setdefault(n_idx, set()).add(rid)
+            if adj >= 0:
+                reg_by_id[rid].iric_neighbors.append(adj)
+            curr = nxt
+            visited_steps += 1
             if curr == start:
                 break
-        return pts
+        reg.contour_elements = loop_ces
+        reg.contour_node_ids = [ce.node_idx for ce in loop_ces]
+        reg.iric_neighbors = sorted(set(reg.iric_neighbors))
+        pts = [(nodes[ce.node_idx].x, nodes[ce.node_idx].y) for ce in loop_ces]
+        reg.area = abs(shoelace_area(pts))
 
-    def topology_hash(self) -> str:
-        """Compute deterministic SHA-256 hash (`s2_dcel_topology`) of the DCEL graph."""
-        h = hashlib.sha256()
-        for vid in sorted(self.vertices):
-            v = self.vertices[vid]
-            h.update(f"V:{vid}:{v.x:.6f}:{v.y:.6f}:{int(v.locked)};".encode())
-        for hid in sorted(self.half_edges):
-            he = self.half_edges[hid]
-            h.update(
-                f"H:{hid}:{he.origin}:{he.twin}:{he.face}:{int(he.is_wire)}:{len(he.points)};".encode()
-            )
-        for fid in sorted(self.faces):
-            f = self.faces[fid]
-            h.update(f"F:{fid}:{f.outer_he}:{int(f.is_exterior)};".encode())
-        return h.hexdigest()
+    for n_idx, rids in vertex_regions.items():
+        if len(rids) >= 3:
+            nodes[n_idx].node_type = NODE_TYPE_BRANCH_OR_PUNCTURED
+
+    graph = BoundaryGraph(width=w, height=h, nodes=nodes, regions=regions)
+    if decimate:
+        remove_redundant_nodes(graph)
+    return graph
 
 
-def _link_face_cycles(dcel: DCEL) -> None:
-    """Link half-edges into closed cycles per face and compute signed areas."""
-    face_hes: dict[int, list[HalfEdge]] = {}
-    for he in dcel.half_edges.values():
-        if he.face > 0 and not he.is_wire:
-            face_hes.setdefault(he.face, []).append(he)
-
-    for fid, hes in face_hes.items():
-        by_origin: dict[int, list[HalfEdge]] = {}
-        for he in hes:
-            by_origin.setdefault(he.origin, []).append(he)
-        used: set[int] = set()
-        best_loop: list[HalfEdge] = []
-        best_area = -1.0
-        for start_he in hes:
-            if start_he.hid in used:
-                continue
-            loop: list[HalfEdge] = []
-            curr = start_he
-            while curr.hid not in used:
-                used.add(curr.hid)
-                loop.append(curr)
-                end_pt = curr.points[-1]
-                end_vid = dcel.get_or_create_vertex(*end_pt).vid
-                cands = [c for c in by_origin.get(end_vid, []) if c.hid not in used]
-                if not cands:
-                    break
-                curr = cands[0]
-            if not loop:
-                continue
-            pts = [p for h_item in loop for p in h_item.points[:-1]]
-            area = polygon_signed_area(pts)
-            # Ensure CCW orientation in (x, y) by reversing half-edge cycle links if needed
-            if area < 0.0:
-                loop = list(reversed(loop))
-                for h_item in loop:
-                    h_item.points = list(reversed(h_item.points))
-                    h_item.origin = dcel.get_or_create_vertex(*h_item.points[0]).vid
-                area = -area
-            if area > best_area:
-                best_area = area
-                best_loop = loop
-        if best_loop:
-            for idx, he in enumerate(best_loop):
-                nxt = best_loop[(idx + 1) % len(best_loop)]
-                he.next_he = nxt.hid
-                nxt.prev_he = he.hid
-            dcel.faces[fid].outer_he = best_loop[0].hid
-            dcel.faces[fid].area = best_area
-
-
-def build_dcel(
-    merged: MergedRegions,
-    junction_nodes: list[tuple[float, float, str]] | None = None,
-    wire_polylines: list[list[tuple[float, float]]] | None = None,
-) -> DCEL:
-    """Build a watertight planar DCEL from merged regions, junctions, and wire strokes."""
-    dcel = DCEL()
-    dcel.faces[0] = Face(fid=0, outer_he=-1, is_exterior=True)
-    for fid, oklab_col in merged.region_oklab.items():
-        dcel.faces[fid] = Face(fid=fid, oklab_color=oklab_col, is_exterior=False)
-
-    for chain in merged.chains:
-        if len(chain.points) >= 2:
-            dcel.add_edge_pair(chain.points, chain.left_label, chain.right_label, is_wire=False)
-
-    _link_face_cycles(dcel)
-    for poly in wire_polylines or ():
-        if len(poly) >= 2:
-            dcel.add_edge_pair(poly, face_left=0, face_right=0, is_wire=True)
-    dcel.lock_high_degree_and_junctions(junction_nodes or [])
-    return dcel
-
-
-__all__ = ["DCEL", "Face", "HalfEdge", "Vertex", "build_dcel"]
+def build_dcel(label_map: IntArray, image_f: NDArray[np.float64] | None = None) -> BoundaryGraph:
+    """Compatibility wrapper for Stage 4 DCEL / BoundaryGraph construction."""
+    img = np.ones((*label_map.shape, 4), dtype=np.float64) if image_f is None else image_f
+    return trace_boundary_graph(label_map, img, decimate=True)

@@ -1,238 +1,228 @@
-"""Vectorized forward sub-pixel PSF renderer for planar edge boundaries."""
+"""Stage 3 SubPixelSegmenter & WeightsFinder: Simplex QP unmixing, beach merge, and 42f halo check."""
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
-
+import kurva_robust
 import numpy as np
-from scipy.special import erf
+from numpy.typing import NDArray
 
-_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+from kurva_core.inference.profile_presets import EngineParameters
+from kurva_core.topology.watershed import would_change_topology
 
-
-@dataclass(frozen=True)
-class BoundaryRibbon:
-    """Active Oklab pixel ribbon surrounding a SharedEdge boundary."""
-
-    pixel_xy: np.ndarray
-    pixel_oklab: np.ndarray
-    color_left: np.ndarray
-    color_right: np.ndarray
-    delta_e_ok: float
-    data_weight: float
-    smooth_scale: float
+FloatArray = NDArray[np.float64]
+IntArray = NDArray[np.int32]
 
 
-def _polyline_min_dist2(
-    pixel_xy: np.ndarray, poly_pts: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute squared distance and signed distance to a piecewise linear curve."""
-    m, k = len(pixel_xy), len(poly_pts)
-    if m == 0 or k < 2:
-        zeros = np.zeros(m, dtype=np.float64)
-        return zeros, zeros
-
-    a, b = poly_pts[:-1], poly_pts[1:]
-    ab = b - a
-    len2 = np.sum(ab * ab, axis=1) + 1e-12
-    n_left = np.stack([ab[:, 1], -ab[:, 0]], axis=1) / np.sqrt(len2)[:, None]
-
-    best_d2 = np.full(m, np.inf, dtype=np.float64)
-    best_sign = np.ones(m, dtype=np.float64)
-    for s0 in range(0, len(a), 128):
-        s1 = min(len(a), s0 + 128)
-        a_c, ab_c, l2_c, nl_c = a[s0:s1], ab[s0:s1], len2[s0:s1], n_left[s0:s1]
-        t = np.clip(
-            np.sum((pixel_xy[:, None, :] - a_c[None, :, :]) * ab_c[None, :, :], axis=2)
-            / l2_c[None, :],
-            0.0,
-            1.0,
-        )
-        delta = pixel_xy[:, None, :] - (a_c[None, :, :] + t[:, :, None] * ab_c[None, :, :])
-        d2 = np.sum(delta * delta, axis=2)
-        idx = np.argmin(d2, axis=1)
-        row_idx = np.arange(m)
-        min_d2 = d2[row_idx, idx]
-        sign_c = np.where(np.sum(delta[row_idx, idx] * nl_c[idx], axis=1) >= 0.0, 1.0, -1.0)
-        better = min_d2 < best_d2
-        best_d2 = np.where(better, min_d2, best_d2)
-        best_sign = np.where(better, sign_c, best_sign)
-    return best_d2, best_sign * np.sqrt(np.maximum(best_d2, 0.0))
+def compute_segment_means(image_f: FloatArray, labels: IntArray, n_segs: int) -> FloatArray:
+    """Compute mean RGBA color per segment ID."""
+    flat_img = image_f.reshape(-1, 4)
+    flat_lbl = labels.ravel()
+    counts = np.maximum(np.bincount(flat_lbl, minlength=n_segs), 1)
+    means = np.zeros((n_segs, 4), dtype=np.float64)
+    for c in range(4):
+        means[:, c] = np.bincount(flat_lbl, weights=flat_img[:, c], minlength=n_segs) / counts
+    return means
 
 
-def signed_distance_to_polyline(pixel_xy: np.ndarray, poly_pts: np.ndarray) -> np.ndarray:
-    """Return signed perpendicular distance from pixel centers to a piecewise curve."""
-    _, signed = _polyline_min_dist2(pixel_xy, poly_pts)
-    return signed
+def compute_pixel_weights_qp(
+    pixel_rgba: FloatArray,
+    neighbor_colors: list[list[float]],
+) -> list[float]:
+    """Solve simplex QP via Rust kernel for 1..9 neighbor colors."""
+    if not neighbor_colors:
+        return []
+    m = min(9, len(neighbor_colors))
+    p = [float(pixel_rgba[0]), float(pixel_rgba[1]), float(pixel_rgba[2]), float(pixel_rgba[3])]
+    cols = [[float(c[0]), float(c[1]), float(c[2]), float(c[3])] for c in neighbor_colors[:m]]
+    return list(kurva_robust.simplex_qp_solve(p, cols))
 
 
-def evaluate_psf_coverage(signed_dist: np.ndarray, sigma: float = 0.55) -> np.ndarray:
-    """Evaluate Gaussian PSF sub-pixel coverage w in [0, 1] via scipy.special.erf."""
-    sig = max(float(sigma), 1e-3)
-    return 0.5 * (1.0 + erf(signed_dist * (_INV_SQRT2 / sig)))
-
-
-def compute_psf_data_energy(
-    poly_pts: np.ndarray,
-    ribbon: BoundaryRibbon,
-    *,
-    sigma: float = 0.55,
-    charbonnier_eps: float = 0.02,
+def compute_pixel_cost(
+    pixel_rgba: FloatArray,
+    mix_rgba: FloatArray,
+    w_self: float,
+    self_weight_eps: float = 0.1,
+    p_low: float = 0.01,
+    p_high: float = 1.0,
 ) -> float:
-    """Compute robust Charbonnier Oklab residual energy over the active ribbon."""
-    energy, _ = compute_psf_data_energy_and_grad(
-        poly_pts, ribbon, sigma=sigma, charbonnier_eps=charbonnier_eps, compute_grad=False
-    )
-    return energy
+    """Compute Stage 3 pixel reconstruction cost."""
+    diff = pixel_rgba - mix_rgba
+    recon = float(np.dot(diff, diff))
+    return recon + p_low * max(0.0, 1.0 - w_self) + p_high * max(0.0, self_weight_eps - w_self)
 
 
-def compute_psf_data_energy_and_grad(
-    poly_pts: np.ndarray,
-    ribbon: BoundaryRibbon,
-    *,
-    sigma: float = 0.55,
-    charbonnier_eps: float = 0.02,
-    compute_grad: bool = True,
-) -> tuple[float, np.ndarray]:
-    """Compute Charbonnier PSF Oklab residual and analytical gradient wrt poly_pts."""
-    k, m = len(poly_pts), len(ribbon.pixel_xy)
-    grad = np.zeros((k, 2), dtype=np.float64)
-    if m == 0 or k < 2:
-        return 0.0, grad
-
-    a, b = poly_pts[:-1], poly_pts[1:]
-    ab = b - a
-    len2 = np.sum(ab * ab, axis=1) + 1e-12
-    n_left = np.stack([ab[:, 1], -ab[:, 0]], axis=1) / np.sqrt(len2)[:, None]
-
-    diff_pa = ribbon.pixel_xy[:, None, :] - a[None, :, :]
-    t_all = np.clip(np.sum(diff_pa * ab[None, :, :], axis=2) / len2[None, :], 0.0, 1.0)
-    delta_all = ribbon.pixel_xy[:, None, :] - (a[None, :, :] + t_all[:, :, None] * ab[None, :, :])
-    d2_all = np.sum(delta_all * delta_all, axis=2)
-
-    seg_idx = np.argmin(d2_all, axis=1)
-    row_idx = np.arange(m)
-    delta = delta_all[row_idx, seg_idx]
-    t_best = t_all[row_idx, seg_idx]
-    sign = np.where(np.sum(delta * n_left[seg_idx], axis=1) >= 0.0, 1.0, -1.0)
-    dist = np.sqrt(np.maximum(d2_all[row_idx, seg_idx], 1e-12))
-    signed_d = sign * dist
-
-    sig = max(float(sigma), 1e-3)
-    w = 0.5 * (1.0 + erf(signed_d * (_INV_SQRT2 / sig)))
-    c_diff = ribbon.color_left - ribbon.color_right
-    err = (w[:, None] * c_diff[None, :] + ribbon.color_right[None, :]) - ribbon.pixel_oklab
-    denom = np.sqrt(np.sum(err * err, axis=1) + charbonnier_eps * charbonnier_eps)
-    energy = float(ribbon.data_weight * np.sum(denom - charbonnier_eps))
-    if not compute_grad:
-        return energy, grad
-
-    dw_ds = (1.0 / (sig * math.sqrt(2.0 * math.pi))) * np.exp(-0.5 * (signed_d / sig) ** 2)
-    d_e_ds = ribbon.data_weight * np.sum((err / denom[:, None]) * c_diff[None, :], axis=1) * dw_ds
-    d_e_dproj = -(d_e_ds * sign / dist)[:, None] * delta
-    np.add.at(grad[:-1], seg_idx, (1.0 - t_best)[:, None] * d_e_dproj)
-    np.add.at(grad[1:], seg_idx, t_best[:, None] * d_e_dproj)
-    return energy, grad
+def _neighbor_ids(labels: IntArray, y: int, x: int, radius: int = 1) -> list[int]:
+    h, w = labels.shape
+    own = int(labels[y, x])
+    seen = [own]
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < h and 0 <= nx < w:
+                nid = int(labels[ny, nx])
+                if nid not in seen:
+                    seen.append(nid)
+                    if len(seen) >= 9:
+                        return seen
+    return seen
 
 
-def compute_ribbon_weights(
-    delta_e_ok: float,
-    *,
-    profile_name: str = "logo",
-    photo_contrast_threshold: float = 0.12,
-) -> tuple[float, float]:
-    """Return (data_weight, smooth_scale) according to profile and edge contrast."""
-    if profile_name in ("logo", "line_art"):
-        return 1.0, 1.0
-    if delta_e_ok >= photo_contrast_threshold:
-        return 1.0, 1.0
-    return 0.25, 4.0
+def extract_42_halo_features(
+    image_f: FloatArray,
+    labels: IntArray,
+    seg_id: int,
+    seg_means: FloatArray,
+) -> list[float]:
+    """Extract 42-element segment halo feature vector with 1D RGBA PCA residual variance at index 41."""
+    mask = labels == seg_id
+    pts = image_f[mask]
+    n_px = int(pts.shape[0])
+    f = [0.0] * 42
+    f[0] = float(n_px)
+    if n_px == 0:
+        return f
+
+    h, w = labels.shape
+    ys, xs = np.where(mask)
+    interior = 0
+    nb_ids: set[int] = set()
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        is_int = True
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ny, nx = y + dy, x + dx
+            if not (0 <= ny < h and 0 <= nx < w) or int(labels[ny, nx]) != seg_id:
+                is_int = False
+                if 0 <= ny < h and 0 <= nx < w:
+                    nb_ids.add(int(labels[ny, nx]))
+        if is_int:
+            interior += 1
+
+    f[1] = float(interior) / max(float(n_px), 1.0)
+    f[11] = float(len(nb_ids))
+    f[14] = float(len(nb_ids))
+    f[18] = float(len(nb_ids))
+    f[19] = 1.0 if interior == 0 else 0.0
+    f[20] = float(len(nb_ids))
+
+    mean_c = np.mean(pts, axis=0)
+    centered = pts - mean_c
+    tot_var = float(np.mean(np.sum(centered * centered, axis=1)))
+    f[5] = tot_var
+
+    # 10-iteration power-method 1D RGBA PCA residual variance at index 41
+    if n_px >= 2 and tot_var > 1e-12:
+        cov = (centered.T @ centered) / float(n_px)
+        v = np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float64)
+        for _ in range(10):
+            nv = cov @ v
+            nrm = float(np.linalg.norm(nv))
+            if nrm > 1e-12:
+                v = nv / nrm
+        proj = centered @ v
+        pca_var = float(np.mean(proj * proj))
+        f[41] = max(0.0, (tot_var - pca_var) / max(tot_var, 1e-12))
+    else:
+        f[41] = 0.0
+
+    if nb_ids:
+        dists = [float(np.linalg.norm(mean_c - seg_means[nb])) for nb in nb_ids]
+        f[22] = min(dists)
+        f[23] = float(np.mean(dists))
+        f[28] = max(dists)
+    return f
 
 
-def extract_boundary_ribbon(
-    points: np.ndarray,
-    oklab_image: np.ndarray,
-    color_left: np.ndarray,
-    color_right: np.ndarray,
-    *,
-    locked_junctions: set[tuple[int, int]] | None = None,
-    junction_grid: np.ndarray | None = None,
-    is_closed: bool = False,
-    profile_name: str = "logo",
-    photo_contrast_threshold: float = 0.12,
-    ribbon_radius_px: float = 2.5,
-    junction_exclusion_px: float = 1.5,
-) -> BoundaryRibbon | None:
-    """Extract active Oklab pixels within 2.5 px of an edge, excluding junctions."""
-    if len(points) < 2:
-        return None
-    h, w, _ = oklab_image.shape
-    c_left = np.asarray(color_left, dtype=np.float64)
-    c_right = np.asarray(color_right, dtype=np.float64)
-    delta_e_ok = float(np.linalg.norm(c_left - c_right))
-    data_weight, smooth_scale = compute_ribbon_weights(
-        delta_e_ok, profile_name=profile_name, photo_contrast_threshold=photo_contrast_threshold
-    )
-    pad = int(math.ceil(ribbon_radius_px)) + 1
-    x0 = max(0, int(math.floor(float(np.min(points[:, 0])))) - pad)
-    x1 = min(w, int(math.ceil(float(np.max(points[:, 0])))) + pad)
-    y0 = max(0, int(math.floor(float(np.min(points[:, 1])))) - pad)
-    y1 = min(h, int(math.ceil(float(np.max(points[:, 1])))) + pad)
-    if x1 <= x0 or y1 <= y0:
-        return None
+def classify_shadow_halo(features_42: list[float], reduce_noise_order: int = 1) -> bool:
+    """Clean-room classifier identifying thin anti-aliased halo/shadow slivers."""
+    n_px = features_42[0]
+    interior_ratio = features_42[1]
+    n_neighbors = features_42[11]
+    pca_resid = features_42[41]
+    min_nb_dist = features_42[22]
 
-    gx, gy = np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5)
-    cand_xy = np.stack([gx.ravel(), gy.ravel()], axis=1)
-    d2, _ = _polyline_min_dist2(cand_xy, points.astype(np.float64))
-    keep = d2 <= (ribbon_radius_px * ribbon_radius_px)
-    if not np.any(keep):
-        return None
-    cand_xy = cand_xy[keep]
-
-    junc_pts: list[tuple[float, float]] = []
-    if not is_closed:
-        junc_pts.append((float(points[0, 0]), float(points[0, 1])))
-        junc_pts.append((float(points[-1, 0]), float(points[-1, 1])))
-    if junction_grid is not None:
-        jx0, jx1 = max(0, x0 - 2), min(junction_grid.shape[1], x1 + 3)
-        jy0, jy1 = max(0, y0 - 2), min(junction_grid.shape[0], y1 + 3)
-        if jx1 > jx0 and jy1 > jy0:
-            for ry, rx in np.argwhere(junction_grid[jy0:jy1, jx0:jx1]):
-                junc_pts.append((float(jx0 + rx), float(jy0 + ry)))
-    elif locked_junctions:
-        for jx, jy in locked_junctions:
-            if x0 - 2 <= jx <= x1 + 2 and y0 - 2 <= jy <= y1 + 2:
-                junc_pts.append((float(jx), float(jy)))
-
-    if junc_pts:
-        j_arr = np.asarray(junc_pts, dtype=np.float64)
-        min_j_d2 = np.min(np.sum((cand_xy[:, None, :] - j_arr[None, :, :]) ** 2, axis=2), axis=1)
-        cand_xy = cand_xy[min_j_d2 > (junction_exclusion_px * junction_exclusion_px)]
-    if len(cand_xy) < 3:
-        return None
-
-    px_i = np.clip(np.floor(cand_xy[:, 0]).astype(np.int32), 0, w - 1)
-    py_i = np.clip(np.floor(cand_xy[:, 1]).astype(np.int32), 0, h - 1)
-    return BoundaryRibbon(
-        cand_xy, oklab_image[py_i, px_i].astype(np.float64),
-        c_left, c_right, delta_e_ok, data_weight, smooth_scale,
-    )
+    if n_px <= 0.0 or interior_ratio > 0.15:
+        return False
+    if n_neighbors >= 2.0 and pca_resid < 0.35 and min_nb_dist > 0.02:
+        return reduce_noise_order >= 0
+    return False
 
 
-def slice_ribbon(
-    ribbon: BoundaryRibbon | None, pts: np.ndarray, pad: float = 3.5
-) -> BoundaryRibbon | None:
-    """Restrict a BoundaryRibbon to pixels near a local span."""
-    if ribbon is None or len(ribbon.pixel_xy) == 0:
-        return None
-    x0, y0 = float(np.min(pts[:, 0])) - pad, float(np.min(pts[:, 1])) - pad
-    x1, y1 = float(np.max(pts[:, 0])) + pad, float(np.max(pts[:, 1])) + pad
-    xy = ribbon.pixel_xy
-    mask = (xy[:, 0] >= x0) & (xy[:, 0] <= x1) & (xy[:, 1] >= y0) & (xy[:, 1] <= y1)
-    if int(np.sum(mask)) < 3:
-        return None
-    return BoundaryRibbon(
-        xy[mask], ribbon.pixel_oklab[mask], ribbon.color_left,
-        ribbon.color_right, ribbon.delta_e_ok, ribbon.data_weight, ribbon.smooth_scale,
-    )
+def run_subpixel_deblending(
+    image_f: FloatArray,
+    labels: IntArray,
+    params: EngineParameters,
+) -> tuple[IntArray, FloatArray, FloatArray]:
+    """Run Stage 3 Simplex QP weights, beach sliver absorption, and halo cleanup."""
+    out_labels = labels.copy()
+    h, w = out_labels.shape
+    n_segs = int(np.max(out_labels)) + 1
+    seg_means = compute_segment_means(image_f, out_labels, n_segs)
+
+    radius = 2 if params.use_connected_24_iteration else 1
+    bnd_mask = np.zeros((h, w), dtype=bool)
+    if h > 1:
+        dv = out_labels[1:, :] != out_labels[:-1, :]
+        bnd_mask[1:, :] |= dv
+        bnd_mask[:-1, :] |= dv
+    if w > 1:
+        dh = out_labels[:, 1:] != out_labels[:, :-1]
+        bnd_mask[:, 1:] |= dh
+        bnd_mask[:, :-1] |= dh
+
+    costs = np.zeros((h, w), dtype=np.float64)
+    ys, xs = np.where(bnd_mask)
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        nids = _neighbor_ids(out_labels, y, x, radius=radius)
+        cols = [seg_means[nid].tolist() for nid in nids]
+        wts = compute_pixel_weights_qp(image_f[y, x], cols)
+        mix = np.zeros(4, dtype=np.float64)
+        for wt, nid in zip(wts, nids):
+            mix += wt * seg_means[nid]
+        costs[y, x] = compute_pixel_cost(
+            image_f[y, x],
+            mix,
+            wts[0] if wts else 1.0,
+            params.self_weight_eps,
+            params.self_weight_penalty_low,
+            params.self_weight_penalty_high,
+        )
+
+    # Beach sliver absorption: 0-interior segments with low 4-neighbor ratio
+    counts = np.bincount(out_labels.ravel(), minlength=n_segs)
+    for sid in range(n_segs):
+        if counts[sid] == 0 or counts[sid] > 16:
+            continue
+        sy, sx = np.where(out_labels == sid)
+        for y, x in zip(sy.tolist(), sx.tolist()):
+            nbs = [
+                int(out_labels[y + dy, x + dx])
+                for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                if 0 <= y + dy < h and 0 <= x + dx < w and int(out_labels[y + dy, x + dx]) != sid
+            ]
+            if not nbs:
+                continue
+            best_nb = min(nbs, key=lambda nb: float(np.sum((image_f[y, x] - seg_means[nb]) ** 2)))
+            new_cost = float(np.sum((image_f[y, x] - seg_means[best_nb]) ** 2))
+            if new_cost - costs[y, x] < params.beach_lambda_f and not would_change_topology(
+                out_labels, y, x, best_nb
+            ):
+                out_labels[y, x] = best_nb
+
+    # Flagged halo/shadow segment cleanup when anti-aliased
+    if params.is_anti_aliased:
+        for sid in range(n_segs):
+            feats = extract_42_halo_features(image_f, out_labels, sid, seg_means)
+            if classify_shadow_halo(feats, params.reduce_noise_order):
+                sy, sx = np.where(out_labels == sid)
+                for y, x in zip(sy.tolist(), sx.tolist()):
+                    nbs = [
+                        int(out_labels[y + dy, x + dx])
+                        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                        if 0 <= y + dy < h and 0 <= x + dx < w and int(out_labels[y + dy, x + dx]) != sid
+                    ]
+                    if nbs:
+                        best_nb = min(nbs, key=lambda nb: float(np.sum((image_f[y, x] - seg_means[nb]) ** 2)))
+                        if not would_change_topology(out_labels, y, x, best_nb):
+                            out_labels[y, x] = best_nb
+
+    return out_labels, seg_means, costs

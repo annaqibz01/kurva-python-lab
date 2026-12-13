@@ -1,251 +1,228 @@
-"""Adaptive perceptual Oklab quantizer with plateau unmixing and extremum anchoring."""
+"""Stage 1 PaletteFinder: 16-bin 26-connected peak detection, K-Means, and 62-feature K selector."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import NDArray
 
-from kurva_core.inference.oklab_colorspace import (
-    absorb_speckles,
-    compute_gradient_mag,
-    guided_smooth_oklab,
-    oklab_to_srgb_uint8,
-    srgb_to_oklab,
-    to_srgb_float,
-)
+from kurva_core.color.signal import compute_edge_image
+from kurva_core.color.spaces import linear_rgb_to_oklab, oklab_to_linear_rgb, srgb_to_linear
 
-if TYPE_CHECKING:
-    from kurva_core.inference.profile_presets import VectorProfileConfig
+FloatArray = NDArray[np.float64]
+IntArray = NDArray[np.int32]
 
 
-@dataclass
-class OklabQuantizationResult:
-    """Deterministic perceptual color partition and sub-pixel unmixing metadata."""
+@dataclass(frozen=True)
+class PaletteResult:
+    """Quantized palette in Oklab and sRGB, plus pixel label assignments."""
 
-    label_map: np.ndarray
-    palette_srgb: np.ndarray
-    alpha_field: np.ndarray
-    mode: str
-    stats: dict[str, float]
-
-
-def classify_content_complexity(
-    oklab: np.ndarray, grad: np.ndarray
-) -> tuple[str, dict[str, float]]:
-    """Distinguish flat graphics/logos from continuous-tone realistic photos."""
-    step = max(1, int(np.sqrt(oklab.shape[0] * oklab.shape[1] / 8192)))
-    sub = oklab[::step, ::step].reshape(-1, 3)
-    bins = np.round(sub * 16.0).astype(np.int32)
-    unique_bins = int(np.unique(bins, axis=0).shape[0])
-    low_grad_ratio = float(np.mean(grad < 0.025))
-    mid_grad_ratio = float(np.mean((grad >= 0.006) & (grad < 0.045)))
-    is_flat = (unique_bins <= 18 and mid_grad_ratio < 0.14) or (
-        low_grad_ratio > 0.90 and unique_bins <= 28
-    )
-    mode = "flat_graphic" if is_flat else "photo"
-    return mode, {
-        "unique_bins": float(unique_bins),
-        "low_grad_ratio": low_grad_ratio,
-        "mid_grad_ratio": mid_grad_ratio,
-    }
+    k: int
+    centroids_oklab: FloatArray
+    centroids_rgba: FloatArray
+    labels: IntArray
+    err_term: float
+    total_cost: float
+    features_62: tuple[float, ...]
 
 
-def _kmeans_pp_oklab(
-    pts: np.ndarray,
+def detect_histogram_peaks(
+    oklab_pixels: FloatArray,
+    srgb_pixels: FloatArray,
+    weights: FloatArray,
+    bins_per_ch: int = 16,
+    peak_thresh: float = 2.0,
+) -> tuple[FloatArray, NDArray[np.float64]]:
+    """Build weighted 16x16x16 3D histogram and extract 26-connected local maxima >= peak_thresh."""
+    rgb = np.clip(srgb_pixels[..., :3], 0.0, 1.0).reshape(-1, 3)
+    lab = oklab_pixels.reshape(-1, 3)
+    w = weights.reshape(-1)
+
+    idx = np.clip(np.floor(rgb * (bins_per_ch - 1e-6)).astype(np.int32), 0, bins_per_ch - 1)
+    flat = idx[:, 0] * (bins_per_ch * bins_per_ch) + idx[:, 1] * bins_per_ch + idx[:, 2]
+    n_bins = bins_per_ch ** 3
+
+    hist = np.bincount(flat, weights=w, minlength=n_bins).reshape(bins_per_ch, bins_per_ch, bins_per_ch)
+    lab_sum = np.zeros((n_bins, 3), dtype=np.float64)
+    for c in range(3):
+        lab_sum[:, c] = np.bincount(flat, weights=w * lab[:, c], minlength=n_bins)
+
+    padded = np.pad(hist, 1, mode="constant", constant_values=-1.0)
+    is_peak = hist >= peak_thresh
+    for dz in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dz == 0 and dy == 0 and dx == 0:
+                    continue
+                nb = padded[1 + dz : 1 + dz + bins_per_ch, 1 + dy : 1 + dy + bins_per_ch, 1 + dx : 1 + dx + bins_per_ch]
+                is_peak &= hist >= nb
+
+    pz, py, px = np.where(is_peak)
+    if len(pz) == 0:
+        top_flat = int(np.argmax(hist))
+        mean_lab = lab_sum[top_flat] / max(float(hist.ravel()[top_flat]), 1e-9)
+        return mean_lab.reshape(1, 3), np.array([float(hist.ravel()[top_flat])], dtype=np.float64)
+
+    p_flat = pz * (bins_per_ch * bins_per_ch) + py * bins_per_ch + px
+    p_wts = hist[pz, py, px]
+    order = np.argsort(-p_wts)
+    p_flat = p_flat[order]
+    p_wts = p_wts[order]
+    centroids = lab_sum[p_flat] / np.maximum(p_wts[:, None], 1e-9)
+    return centroids, p_wts
+
+
+def _kmeans_oklab(
+    lab_flat: FloatArray,
+    w_flat: FloatArray,
+    init_centers: FloatArray,
     k: int,
-    max_iters: int = 12,
-    seed_pts: np.ndarray | None = None,
-) -> np.ndarray:
-    n = pts.shape[0]
-    k = max(1, min(k, n))
-    centers = np.zeros((k, 3), dtype=np.float32)
-    start_idx = 0
-    if seed_pts is not None and seed_pts.shape[0] > 0:
-        take = min(k, seed_pts.shape[0])
-        centers[:take] = seed_pts[:take]
-        start_idx = take
-    if start_idx == 0:
-        centers[0] = pts[int(np.argmin(np.sum(pts**2, axis=1)))]
-        start_idx = 1
-    d2 = np.min(np.sum((pts[:, None, :] - centers[None, :start_idx, :]) ** 2, axis=-1), axis=1)
-    for i in range(start_idx, k):
-        idx = int(np.argmax(d2))
-        centers[i] = pts[idx]
-        new_d2 = np.sum((pts - centers[i]) ** 2, axis=1)
-        d2 = np.minimum(d2, new_d2)
-    for _ in range(max_iters):
-        dists = np.sum((pts[:, None, :] - centers[None, :, :]) ** 2, axis=-1)
-        assign = np.argmin(dists, axis=1)
-        moved = False
+    max_iter: int = 10,
+    tol: float = 0.01,
+) -> tuple[FloatArray, IntArray, float, float]:
+    """Run weighted Oklab K-Means for up to max_iter iterations."""
+    n = lab_flat.shape[0]
+    if init_centers.shape[0] >= k:
+        centers = init_centers[:k].copy()
+    else:
+        rng = np.random.default_rng(42 + k)
+        extra_idx = rng.choice(n, size=k - init_centers.shape[0], replace=True)
+        centers = np.vstack([init_centers, lab_flat[extra_idx]])
+
+    labels = np.zeros(n, dtype=np.int32)
+    for _ in range(max_iter):
+        dists = np.sum((lab_flat[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+        labels = np.argmin(dists, axis=1).astype(np.int32)
+        new_centers = centers.copy()
         for ci in range(k):
-            mask = assign == ci
+            mask = labels == ci
             if np.any(mask):
-                nc = np.mean(pts[mask], axis=0)
-                if np.sum((nc - centers[ci]) ** 2) > 1e-9:
-                    moved = True
-                centers[ci] = nc
-        if not moved:
+                cw = w_flat[mask]
+                w_sum = float(np.sum(cw))
+                if w_sum > 1e-12:
+                    new_centers[ci] = np.sum(lab_flat[mask] * cw[:, None], axis=0) / w_sum
+        move = float(np.max(np.linalg.norm(new_centers - centers, axis=1)))
+        centers = new_centers
+        if move < tol:
             break
-    return centers
+
+    assigned = centers[labels]
+    pixel_cost = w_flat * np.sum((lab_flat - assigned) ** 2, axis=1)
+    err_term = math.log10(float(np.sum(pixel_cost)) + 1.0)
+    cl_weights = np.bincount(labels, weights=w_flat, minlength=k)
+    min_cl_wt = float(np.min(cl_weights)) if k > 0 else 0.0
+    return centers, labels, err_term, min_cl_wt
 
 
-def _merge_close_centers(
-    centers: np.ndarray,
-    pts: np.ndarray,
-    merge_de: float,
-    min_keep: int = 2,
-) -> np.ndarray:
-    if centers.shape[0] <= min_keep or merge_de <= 0.0:
-        return centers
-    dists = np.linalg.norm(pts[:, None, :] - centers[None, :, :], axis=-1)
-    counts = np.bincount(np.argmin(dists, axis=1), minlength=centers.shape[0]).astype(np.float32)
-    order = np.argsort(-counts)
-    kept: list[np.ndarray] = []
-    kept_w: list[float] = []
-    for idx in order:
-        c = centers[idx]
-        w = max(1.0, float(counts[idx]))
-        merged = False
-        for ki, kc in enumerate(kept):
-            if float(np.linalg.norm(c - kc)) < merge_de:
-                tot = kept_w[ki] + w
-                kept[ki] = (kept[ki] * kept_w[ki] + c * w) / tot
-                kept_w[ki] = tot
-                merged = True
-                break
-        if not merged:
-            kept.append(c.copy())
-            kept_w.append(w)
-    return np.stack(kept, axis=0).astype(np.float32)
+def extract_62_palette_features(
+    num_unique: int,
+    n_pixels: int,
+    k_vals: list[int],
+    err_terms: list[float],
+    total_costs: list[float],
+    peak_wts: FloatArray,
+    min_cl_wts: list[float],
+) -> list[float]:
+    """Extract 62-feature candidate palette profile q[0..61]."""
+    q = [0.0] * 62
+    q[0] = float(num_unique)
+    q[1] = float(n_pixels)
+
+    order_tot = np.argsort(total_costs)
+    order_err = np.argsort(err_terms)
+    for i in range(4):
+        q[2 + i] = float(k_vals[int(order_tot[i])])
+        q[6 + i] = float(k_vals[int(order_err[i])])
+        q[10 + i] = float(err_terms[int(order_err[i])])
+
+    rank_tot = np.argsort(order_tot)
+    rank_err = np.argsort(order_err)
+    for i in range(11):
+        q[14 + i] = float(rank_tot[i])
+        q[25 + i] = float(rank_err[i])
+
+    q[36] = float(len(peak_wts))
+    q[37] = float(np.min(peak_wts)) if len(peak_wts) > 0 else 0.0
+
+    min_e, max_e = float(min(err_terms)), float(max(err_terms))
+    span = max(max_e - min_e, 1e-9)
+    for i in range(11):
+        q[38 + i] = (err_terms[i] - min_e) / span
+    q[49] = min_e
+    q[50] = max_e
+
+    for i in range(min(10, len(min_cl_wts))):
+        q[51 + i] = float(min_cl_wts[i])
+    q[61] = float(min_cl_wts[-1]) if min_cl_wts else 0.0
+    return q
 
 
-def _extract_extremum_seeds(oklab: np.ndarray, grad: np.ndarray) -> np.ndarray:
-    flat = oklab.reshape(-1, 3)
-    g_flat = grad.reshape(-1)
-    seeds: list[np.ndarray] = []
-    l_vals = flat[:, 0]
-    dark_mask = l_vals <= np.percentile(l_vals, 1.5)
-    bright_mask = l_vals >= np.percentile(l_vals, 98.5)
-    if np.any(dark_mask):
-        seeds.append(np.median(flat[dark_mask], axis=0))
-    if np.any(bright_mask):
-        seeds.append(np.median(flat[bright_mask], axis=0))
-    hi_grad = g_flat >= np.percentile(g_flat, 92.0)
-    if np.any(hi_grad):
-        hi_pts = flat[hi_grad]
-        seeds.append(hi_pts[int(np.argmin(hi_pts[:, 0]))])
-        seeds.append(hi_pts[int(np.argmax(hi_pts[:, 0]))])
-    dedup: list[np.ndarray] = []
-    for s in seeds:
-        if all(float(np.linalg.norm(s - d)) > 0.035 for d in dedup):
-            dedup.append(s.astype(np.float32))
-    return np.stack(dedup, axis=0) if dedup else np.empty((0, 3), dtype=np.float32)
+def select_optimal_k(q: list[float], total_costs: list[float], k_vals: list[int]) -> int:
+    """Clean-room optimal K selector balancing MDL total_cost and histogram peak count."""
+    best_idx = int(np.argmin(total_costs))
+    best_k = k_vals[best_idx]
+    num_unique = q[0]
+    num_peaks = int(round(q[36]))
+    if num_unique <= 2.0:
+        return 2
+    if 2 <= num_peaks <= 6 and q[50] < 2.2:
+        return min(best_k, num_peaks)
+    return best_k
 
 
-def _sample_plateau_pixels(oklab: np.ndarray, grad: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    thresh = float(np.percentile(grad, 72.0))
-    mask = grad <= max(0.012, min(thresh, 0.045))
-    if float(np.mean(mask)) < 0.15:
-        mask = grad <= float(np.percentile(grad, 50.0))
-    pts = oklab[mask]
-    if pts.shape[0] > 16384:
-        pts = pts[:: max(1, pts.shape[0] // 16384)]
-    return pts, mask
+def quantize_image_oklab(
+    image_f: FloatArray,
+    cost_per_color: float = 0.15,
+    k_override: int | None = None,
+) -> PaletteResult:
+    """Run Stage 1 PaletteFinder using 16-bin 26-peak initialization and Oklab K-Means."""
+    arr = np.asarray(image_f, dtype=np.float64)
+    h, w = arr.shape[:2]
+    rgb = np.clip(arr[..., :3], 0.0, 1.0)
+    lab = linear_rgb_to_oklab(srgb_to_linear(rgb))
+    edge = compute_edge_image(arr)
+    weights = edge.edge_weights
 
+    u8_rgb = np.rint(rgb * 255.0).astype(np.uint32)
+    packed = (u8_rgb[..., 0] << 16) | (u8_rgb[..., 1] << 8) | u8_rgb[..., 2]
+    num_unique = int(len(np.unique(packed)))
 
-def _assign_pixels(
-    oklab: np.ndarray, centers: np.ndarray, collinear_unmixing: bool
-) -> tuple[np.ndarray, np.ndarray]:
-    h, w, _ = oklab.shape
-    flat = oklab.reshape(-1, 3)
-    k = centers.shape[0]
-    dists = np.linalg.norm(flat[:, None, :] - centers[None, :, :], axis=-1)
-    nearest = np.argmin(dists, axis=1)
-    if not collinear_unmixing or k < 2:
-        return nearest.reshape(h, w).astype(np.int32), np.zeros((h, w), dtype=np.float32)
+    peaks_lab, peak_wts = detect_histogram_peaks(lab, rgb, weights)
+    lab_flat = lab.reshape(-1, 3)
+    w_flat = weights.reshape(-1)
 
-    order = np.argsort(dists, axis=1)
-    i0, i1 = order[:, 0], order[:, 1]
-    c0, c1 = centers[i0], centers[i1]
-    v = c1 - c0
-    vv = np.maximum(np.sum(v * v, axis=1), 1e-8)
-    alpha = np.clip(np.sum((flat - c0) * v, axis=1) / vv, 0.0, 1.0)
-    proj = c0 + alpha[:, None] * v
-    perp = np.linalg.norm(flat - proj, axis=1)
-    d0 = dists[np.arange(flat.shape[0]), i0]
-    mix_mask = (d0 > 0.025) & (perp < 0.055)
-    labels = np.where(mix_mask & (alpha > 0.5), i1, i0).reshape(h, w).astype(np.int32)
-    alpha_out = np.where(mix_mask, alpha, 0.0).reshape(h, w).astype(np.float32)
-    return labels, alpha_out
+    k_vals = list(range(2, 13))
+    runs: list[tuple[FloatArray, IntArray, float, float, float]] = []
+    for k in k_vals:
+        centers, labels, err_term, min_wt = _kmeans_oklab(lab_flat, w_flat, peaks_lab, k)
+        tot_cost = err_term + (k - 2) * cost_per_color
+        runs.append((centers, labels, err_term, tot_cost, min_wt))
 
+    err_terms = [r[2] for r in runs]
+    tot_costs = [r[3] for r in runs]
+    min_wts = [r[4] for r in runs]
+    q62 = extract_62_palette_features(num_unique, h * w, k_vals, err_terms, tot_costs, peak_wts, min_wts)
 
-def quantize_oklab_regions(
-    image_srgb: np.ndarray,
-    *,
-    max_colors: int = 0,
-    num_colors: int = 0,
-    min_area_px: int = 8,
-    profile_config: VectorProfileConfig | None = None,
-) -> OklabQuantizationResult:
-    """Partition image via profile-aware Oklab quantization and speckle absorption."""
-    oklab_raw = srgb_to_oklab(to_srgb_float(image_srgb))
-    grad = compute_gradient_mag(oklab_raw)
-    if profile_config is not None:
-        mode = profile_config.name
-        stats: dict[str, float] = {"profile_driven": 1.0}
-        use_plateau = profile_config.plateau_sampling
-        use_unmix = profile_config.collinear_unmixing
-        use_extrema = profile_config.extremum_anchoring
-        merge_de = profile_config.merge_delta_e
-        k_req = max_colors if max_colors > 0 else (
-            num_colors if num_colors > 0 else profile_config.max_colors
-        )
-        eff_min_area = min_area_px if min_area_px > 0 else profile_config.min_area_px
-        guard = profile_config.speckle_contrast_guard
-        protect_strokes = profile_config.protect_elongated_strokes
-        work = oklab_raw if use_plateau else guided_smooth_oklab(oklab_raw)
-    else:
-        mode, stats = classify_content_complexity(oklab_raw, grad)
-        k_req = max_colors if max_colors > 0 else num_colors
-        use_plateau, use_unmix = True, True
-        use_extrema = mode != "flat_graphic"
-        merge_de = 0.035 if k_req <= 0 else 0.0
-        eff_min_area, guard, protect_strokes = min_area_px, 0.0, False
-        work = oklab_raw if mode == "flat_graphic" else guided_smooth_oklab(oklab_raw)
+    opt_k = max(2, min(12, int(k_override))) if k_override is not None else select_optimal_k(q62, tot_costs, k_vals)
+    chosen = runs[opt_k - 2]
+    lin_rgb = oklab_to_linear_rgb(chosen[0])
+    srgb_c = np.where(lin_rgb <= 0.0031308, lin_rgb * 12.92, 1.055 * np.power(lin_rgb, 1.0 / 2.4) - 0.055)
+    rgba_c = np.concatenate([np.clip(srgb_c, 0.0, 1.0), np.ones((opt_k, 1), dtype=np.float64)], axis=1)
 
-    work_grad = grad if use_plateau else compute_gradient_mag(work)
-    if use_plateau:
-        sample_pts, sample_mask = _sample_plateau_pixels(work, work_grad)
-    else:
-        flat = work.reshape(-1, 3)
-        sample_pts = flat[:: max(1, flat.shape[0] // 16384)]
-        sample_mask = np.ones(work.shape[:2], dtype=bool)
-
-    seeds = _extract_extremum_seeds(work, work_grad) if use_extrema else None
-    k = max(2, k_req) if k_req > 0 else (8 if mode == "flat_graphic" else 24)
-    centers = _kmeans_pp_oklab(sample_pts, k, seed_pts=seeds)
-    if merge_de > 0.0 and (profile_config is not None or k_req <= 0):
-        centers = _merge_close_centers(centers, sample_pts, merge_de)
-
-    label_map, alpha_field = _assign_pixels(work, centers, use_unmix)
-    label_map = absorb_speckles(
-        label_map, centers, eff_min_area, contrast_guard=guard, protect_elongated=protect_strokes
-    )
-    palette_srgb = oklab_to_srgb_uint8(centers)
-    stats["palette_colors"] = float(palette_srgb.shape[0])
-    stats["plateau_ratio"] = float(np.mean(sample_mask))
-    return OklabQuantizationResult(
-        label_map=label_map,
-        palette_srgb=palette_srgb,
-        alpha_field=alpha_field,
-        mode=mode,
-        stats=stats,
+    return PaletteResult(
+        k=opt_k,
+        centroids_oklab=chosen[0],
+        centroids_rgba=rgba_c,
+        labels=chosen[1].reshape(h, w),
+        err_term=chosen[2],
+        total_cost=chosen[3],
+        features_62=tuple(q62),
     )
 
 
-quantize_image_oklab = quantize_oklab_regions
-_to_srgb_float = to_srgb_float
-_srgb_to_oklab = srgb_to_oklab
-_oklab_to_srgb_uint8 = oklab_to_srgb_uint8
+def quantize_oklab_regions(image_f: FloatArray, max_colors: int = 12) -> tuple[IntArray, FloatArray]:
+    """Compatibility helper returning (label_map, centroids_oklab)."""
+    res = quantize_image_oklab(image_f, k_override=min(12, max(2, max_colors)))
+    return res.labels, res.centroids_oklab

@@ -1,173 +1,164 @@
-"""End-to-end Pure-Geometry vectorization pipeline (Stage 0 -> Stage 4)."""
+"""End-to-end PipelineController with VmController-style per-stage TokenCache."""
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
-from kurva_core.color import (
-    estimate_blend_gamma,
-    estimate_edge_blur,
-    estimate_noise_sigma,
-    preprocess_dual_space,
-)
-from kurva_core.fields.pure_geometry import PureGeometryProvider
+from kurva_core.color.signal import compute_edge_image, compute_signal_image, gaussian_blur_5x5
+from kurva_core.color.spaces import downsample_nearest_center, flatten_alpha_background, to_premultiplied_rgba
+from kurva_core.inference.oklab_quantizer import PaletteResult, quantize_image_oklab
+from kurva_core.inference.profile_presets import EngineParameters, resolve_profile_config
+from kurva_core.inference.profile_router import SmartProfileRouter
 from kurva_core.serialize.containment import build_containment_dag
-from kurva_core.serialize.gradients import analyze_face_fills
-from kurva_core.serialize.svg_export import SvgMode, export_svg
-from kurva_core.solver.alm_solver import solve_alm_curves
-from kurva_core.solver.mdl_dp import solve_mdl_dp
-from kurva_core.solver.primitives import Primitive
-from kurva_core.solver.structural_relations import detect_structural_relations
-from kurva_core.solver.subpixel_lbfgs import refine_chain_lbfgs
-from kurva_core.topology.dcel import build_dcel
-from kurva_core.topology.regions import build_merged_regions
-from kurva_core.topology.watershed import run_field_guided_watershed
+from kurva_core.serialize.svg_export import export_graph_svg
+from kurva_core.topology.bezier_fitter import CubicBezierSegment, fit_region_beziers
+from kurva_core.topology.curve_smoother import smooth_contours
+from kurva_core.topology.dcel import BoundaryGraph, trace_boundary_graph
+from kurva_core.topology.subpixel_psf_renderer import run_subpixel_deblending
+from kurva_core.topology.watershed import segment_pixels_potts
+
+FloatArray = NDArray[np.float64]
+IntArray = NDArray[np.int32]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass
+class StageTokenCache:
+    """Per-stage token cache avoiding redundant upstream recomputation."""
+
+    tokens: dict[str, tuple[Any, ...]] = field(default_factory=dict)
+    artifacts: dict[str, Any] = field(default_factory=dict)
+    hits: int = 0
+
+    def get(self, stage: str, token: tuple[Any, ...]) -> Any | None:
+        if self.tokens.get(stage) == token:
+            self.hits += 1
+            return self.artifacts.get(stage)
+        return None
+
+    def put(self, stage: str, token: tuple[Any, ...], value: Any) -> None:
+        self.tokens[stage] = token
+        self.artifacts[stage] = value
+
+    def clear(self) -> None:
+        self.tokens.clear()
+        self.artifacts.clear()
+        self.hits = 0
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
-    """Configuration for the v3.1-PureGeometry vectorization pipeline."""
+    """Configuration for end-to-end vectorization."""
 
-    tau_merge: float = 0.04
-    w_max: int = 48
-    lambda_mdl: float = 0.45
-    eta_junc: float = 1.5
-    lbfgs_iters: int = 9
-    enable_subsolver_3c: bool = True
-    enable_gradients: bool = True
-    tau_snap: float = 2.5
+    profile: str | None = None
+    quality: int = 1
+    custom_s1: float | None = None
+    custom_s2: float | None = None
+    flatten_alpha: bool = True
+    hairline_seam: bool = True
+    group_by_color: bool = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class PipelineResult:
-    """Structured output and stage timing diagnostics from vectorize_pure_geometry."""
+    """Complete vectorization result across Stages 0-7."""
 
     svg: str
-    mode: SvgMode
-    topology_hash: str
-    num_faces: int
-    num_primitives: int
-    timings_ms: dict[str, float]
+    params: EngineParameters
+    palette: PaletteResult
+    labels: IntArray
+    graph: BoundaryGraph
+    curves: dict[int, list[CubicBezierSegment]]
+
+
+def vectorize_image(
+    image: NDArray[np.uint8 | np.floating],
+    config: PipelineConfig | None = None,
+    cache: StageTokenCache | None = None,
+) -> PipelineResult:
+    """Execute full Stages 0-7 vectorization pipeline with optional StageTokenCache."""
+    cfg = PipelineConfig() if config is None else config
+    tc = StageTokenCache() if cache is None else cache
+
+    # Stage 0: Premultiplied RGBA, optional flatten, aliased downsample, 5x5 blur, Edge/Signal
+    _, premul_f = to_premultiplied_rgba(image)
+    if cfg.flatten_alpha:
+        premul_f = flatten_alpha_background(premul_f)
+    img_f = downsample_nearest_center(premul_f)
+    img_sig = (img_f.shape, float(np.sum(img_f)))
+    blur_f = gaussian_blur_5x5(img_f)
+    edge_img = compute_edge_image(img_f)
+    sig_img = compute_signal_image(img_f, blur_f)
+
+    # Stage 1: Profile routing + PaletteFinder
+    if cfg.profile is None and cfg.custom_s1 is None and cfg.custom_s2 is None:
+        classification = SmartProfileRouter().route(img_f, quality_override=cfg.quality)
+        params = classification.preset
+    else:
+        params = resolve_profile_config(
+            profile_name=cfg.profile or "logo_aa",
+            quality=cfg.quality,
+            custom_s1=cfg.custom_s1,
+            custom_s2=cfg.custom_s2,
+        )
+
+    pal_tok = (img_sig, params.cost_per_color)
+    palette = tc.get("palette", pal_tok)
+    if palette is None:
+        palette = quantize_image_oklab(img_f, cost_per_color=params.cost_per_color)
+        tc.put("palette", pal_tok, palette)
+
+    # Stage 2: Potts region merging
+    seg_tok = (pal_tok, params.lambda_pre, params.lambda_initial, params.lambda_final, params.min_num_pixels)
+    labels = tc.get("segmentation", seg_tok)
+    if labels is None:
+        labels = segment_pixels_potts(img_f, params, palette_labels=palette.labels)
+        tc.put("segmentation", seg_tok, labels)
+
+    # Stage 3: Sub-pixel de-blending
+    push_tok = (seg_tok, params.beach_lambda_f, params.is_anti_aliased)
+    deblend = tc.get("push_segmentation", push_tok)
+    if deblend is None:
+        deblend = run_subpixel_deblending(img_f, labels, params)
+        tc.put("push_segmentation", push_tok, deblend)
+    clean_labels, seg_means, _ = deblend
+
+    # Stage 4 & Stage 5: Boundary tracing + 3-phase CG contour smoothing
+    smooth_tok = (push_tok, params.prior_strengths, params.length_penalty_weights, params.measurement_types)
+    graph = tc.get("contour_smoothing", smooth_tok)
+    if graph is None:
+        graph = trace_boundary_graph(clean_labels, img_f, decimate=True)
+        graph = smooth_contours(graph, img_f, clean_labels, seg_means, params)
+        tc.put("contour_smoothing", smooth_tok, graph)
+
+    # Stage 6: Bezier fitting
+    bez_tok = (smooth_tok, params.stat_thresh_initial, params.stat_thresh_final, params.bezier_max_iterations)
+    curves = tc.get("bezier_fitting", bez_tok)
+    if curves is None:
+        curves = fit_region_beziers(graph, params)
+        tc.put("bezier_fitting", bez_tok, curves)
+
+    # Stage 7: Containment + SVG export
+    build_containment_dag(graph)
+    svg = export_graph_svg(graph, curves, hairline_seam=cfg.hairline_seam, group_by_color=cfg.group_by_color)
+
+    _ = (edge_img, sig_img)
+    return PipelineResult(
+        svg=svg,
+        params=params,
+        palette=palette,
+        labels=clean_labels,
+        graph=graph,
+        curves=curves,
+    )
 
 
 def vectorize_pure_geometry(
-    image_srgb: np.ndarray,
-    mode: SvgMode = "watertight_stacked",
+    image: NDArray[np.uint8 | np.floating],
     config: PipelineConfig | None = None,
 ) -> PipelineResult:
-    """Vectorize an sRGB image using the v3.1-PureGeometry Stage 0-4 pipeline."""
-    cfg = config or PipelineConfig()
-    timings: dict[str, float] = {}
-    h, w = image_srgb.shape[:2]
-
-    t0 = time.perf_counter()
-    dual = preprocess_dual_space(image_srgb)
-    blend_gamma = estimate_blend_gamma(image_srgb)
-    noise_sigma = estimate_noise_sigma(dual.linear_rgb)
-    edge_blur = estimate_edge_blur(dual.linear_rgb)
-    timings["stage0_ms"] = (time.perf_counter() - t0) * 1000.0
-
-    t1 = time.perf_counter()
-    field = PureGeometryProvider().compute(
-        image_srgb=image_srgb,
-        linear_rgb=dual.linear_rgb,
-        oklab=dual.oklab,
-        blend_gamma=blend_gamma,
-        noise_sigma=noise_sigma,
-        edge_blur=edge_blur,
-    )
-    timings["stage1_ms"] = (time.perf_counter() - t1) * 1000.0
-
-    t2 = time.perf_counter()
-    ws = run_field_guided_watershed(field)
-    merged = build_merged_regions(ws.labels, dual.oklab, tau_merge=cfg.tau_merge)
-    dcel = build_dcel(merged, junction_nodes=ws.junction_nodes, wire_polylines=ws.wire_polylines)
-    timings["stage2_ms"] = (time.perf_counter() - t2) * 1000.0
-
-    t3 = time.perf_counter()
-    prob_c0 = field[..., 5].astype(np.float64)
-    udf = field[..., 0].astype(np.float64)
-    face_primitives: dict[int, list[Primitive]] = {}
-    num_prims = 0
-    for fid, face in dcel.faces.items():
-        if face.is_exterior or face.outer_he < 0:
-            continue
-        poly = dcel.face_polygon(fid)
-        if len(poly) < 3:
-            continue
-        closed_pts = poly + [poly[0]]
-        refined = refine_chain_lbfgs(closed_pts, field, dual.linear_rgb, max_iter=cfg.lbfgs_iters)
-        fitted = solve_mdl_dp(
-            refined,
-            prob_c0=prob_c0,
-            w_max=cfg.w_max,
-            lambda_mdl=cfg.lambda_mdl,
-            eta_junc=cfg.eta_junc,
-        )
-        face_primitives[fid] = fitted.primitives
-        num_prims += len(fitted.primitives)
-
-    if cfg.enable_subsolver_3c and face_primitives:
-        rel_report = detect_structural_relations(face_primitives)
-        if rel_report.relations:
-            locked = {(v.x, v.y) for v in dcel.vertices.values() if v.locked}
-            alm_res = solve_alm_curves(
-                face_primitives,
-                rel_report.relations,
-                udf=udf,
-                locked_coords=locked,
-                tau_snap=cfg.tau_snap,
-            )
-            face_primitives = alm_res.face_primitives
-
-    wire_primitives: list[tuple[list[Primitive], tuple[float, float, float]]] = []
-    for wire_pts in ws.wire_polylines:
-        refined_w = refine_chain_lbfgs(wire_pts, field, dual.linear_rgb, max_iter=cfg.lbfgs_iters)
-        fitted_w = solve_mdl_dp(
-            refined_w,
-            prob_c0=prob_c0,
-            w_max=cfg.w_max,
-            lambda_mdl=cfg.lambda_mdl,
-            eta_junc=cfg.eta_junc,
-        )
-        px = int(np.clip(round(wire_pts[0][0] - 0.5), 0, w - 1))
-        py = int(np.clip(round(wire_pts[0][1] - 0.5), 0, h - 1))
-        w_col = tuple(float(c) for c in dual.oklab[py, px])
-        wire_primitives.append((fitted_w.primitives, (w_col[0], w_col[1], w_col[2])))
-        num_prims += len(fitted_w.primitives)
-    timings["stage3_ms"] = (time.perf_counter() - t3) * 1000.0
-
-    t4 = time.perf_counter()
-    dag = build_containment_dag(dcel)
-    face_fills = (
-        analyze_face_fills(merged.labels, dual.oklab, dag.ordered_faces)
-        if cfg.enable_gradients
-        else None
-    )
-    svg = export_svg(
-        dcel=dcel,
-        face_primitives=face_primitives,
-        wire_primitives=wire_primitives,
-        width=w,
-        height=h,
-        mode=mode,
-        dag=dag,
-        face_fills=face_fills,
-    )
-    timings["stage4_ms"] = (time.perf_counter() - t4) * 1000.0
-    timings["total_ms"] = sum(timings.values())
-
-    return PipelineResult(
-        svg=svg,
-        mode=mode,
-        topology_hash=dcel.topology_hash(),
-        num_faces=len(dag.ordered_faces),
-        num_primitives=num_prims,
-        timings_ms=timings,
-    )
-
-
-__all__ = ["PipelineConfig", "PipelineResult", "vectorize_pure_geometry"]
+    """Compatibility entrypoint executing the full vectorization pipeline."""
+    return vectorize_image(image, config=config)

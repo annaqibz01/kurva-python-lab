@@ -1,201 +1,182 @@
-"""Sub-Solver 3B: Windowed Global MDL Dynamic Programming curve fitter."""
+"""Stage 6 BezierFitter math: chord-length parameterization, degree-adaptive fitDataFixedEnds, and DP merge/swap."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 
 import numpy as np
+from numpy.typing import NDArray
 
-from kurva_core.solver.levien_quartic import CurveMomentsPrefix, fit_g1_cubic_quartic
-from kurva_core.solver.primitives import (
-    CirclePrimitive,
-    CircularArc,
-    CubicBezier,
-    EllipsePrimitive,
-    LineSegment,
-    Primitive,
-    fit_circle_taubin_fast,
-    fit_circle_taubin_odf,
-    fit_ellipse_odf,
-    fit_rounded_rect,
-    primitive_perp_residuals,
-)
-from kurva_core.solver.subpixel_lbfgs import RefinedChain
+from kurva_core.topology.regions import Fragment
+
+FloatArray = NDArray[np.float64]
 
 
-@dataclass(frozen=True, slots=True)
-class FittedChain:
-    """Optimal MDL primitive sequence for a refined boundary chain."""
-
-    primitives: list[Primitive]
-    total_cost: float
-    is_whole_shape: bool
-
-
-def _sample_prob(prob_map: np.ndarray, pt: np.ndarray) -> float:
-    h, w = prob_map.shape
-    x = int(np.clip(round(float(pt[0]) - 0.5), 0, w - 1))
-    y = int(np.clip(round(float(pt[1]) - 0.5), 0, h - 1))
-    return float(np.clip(prob_map[y, x], 1e-4, 1.0 - 1e-4))
+def compute_chord_times(pts: FloatArray) -> FloatArray:
+    """Compute cumulative chord-length parameterization t_j in [0, 1]."""
+    n = len(pts)
+    if n <= 1:
+        return np.zeros(n, dtype=np.float64)
+    diffs = np.diff(pts, axis=0)
+    seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
+    cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    tot = float(cum[-1])
+    if tot <= 1e-12:
+        return np.linspace(0.0, 1.0, n, dtype=np.float64)
+    return cum / tot
 
 
-def _fit_segment_candidates(
-    pts: np.ndarray,
-    moments: CurveMomentsPrefix,
-    i: int,
-    j: int,
-) -> list[Primitive]:
-    """Generate candidate primitives for sub-chain pts[i : j+1]."""
-    sub = pts[i : j + 1]
-    p0 = (float(sub[0, 0]), float(sub[0, 1]))
-    p1 = (float(sub[-1, 0]), float(sub[-1, 1]))
-    cands: list[Primitive] = [LineSegment(p0=p0, p1=p1)]
-    if sub.shape[0] < 4:
-        return cands
-
-    # Tangent estimates at endpoints
-    t0 = sub[min(2, sub.shape[0] - 1)] - sub[0]
-    t1 = sub[-1] - sub[max(0, sub.shape[0] - 3)]
-    area = moments.segment_area(i, j)
-    b0, b1, b2, b3 = fit_g1_cubic_quartic(sub, t0, t1, target_area=area)
-    cands.append(
-        CubicBezier(
-            p0=(float(b0[0]), float(b0[1])),
-            p1=(float(b1[0]), float(b1[1])),
-            p2=(float(b2[0]), float(b2[1])),
-            p3=(float(b3[0]), float(b3[1])),
-        )
+def eval_cubic(p0: FloatArray, p1: FloatArray, p2: FloatArray, p3: FloatArray, t: FloatArray) -> FloatArray:
+    """Evaluate cubic Bezier at parameter vector t."""
+    u = 1.0 - t
+    return (
+        (u ** 3)[:, None] * p0
+        + (3.0 * (u ** 2) * t)[:, None] * p1
+        + (3.0 * u * (t ** 2))[:, None] * p2
+        + (t ** 3)[:, None] * p3
     )
 
-    if sub.shape[0] >= 6:
-        cx, cy, r = fit_circle_taubin_fast(sub)
-        if 1.0 <= r <= 1e4:
-            th0 = math.atan2(p0[1] - cy, p0[0] - cx)
-            th1 = math.atan2(p1[1] - cy, p1[0] - cx)
-            cands.append(
-                CircularArc(center=(cx, cy), radius=r, theta0=th0, theta1=th1, p0=p0, p1=p1)
-            )
-    return cands
+
+def fit_data_fixed_ends(
+    pts: FloatArray,
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float], float]:
+    """Degree-adaptive fixed-ends cubic Bezier fit (k < 3 line, k == 3 quad elevation, k >= 4 damped LS)."""
+    p0 = pts[0]
+    p3 = pts[-1]
+    k = len(pts) - 2
+    t = compute_chord_times(pts)
+
+    if k < 3:
+        p1 = 0.75 * p0 + 0.25 * p3
+        p2 = 0.25 * p0 + 0.75 * p3
+    elif k == 3:
+        # Fixed-ends quadratic (P0, Q1, P3) elevated to cubic
+        u = 1.0 - t
+        b1 = 2.0 * u * t
+        rhs = pts - ((u ** 2)[:, None] * p0 + (t ** 2)[:, None] * p3)
+        denom = max(float(np.dot(b1, b1)), 1e-12)
+        q1 = (b1 @ rhs) / denom
+        p1 = (1.0 / 3.0) * p0 + (2.0 / 3.0) * q1
+        p2 = (2.0 / 3.0) * q1 + (1.0 / 3.0) * p3
+    else:
+        u = 1.0 - t
+        b1 = 3.0 * (u ** 2) * t
+        b2 = 3.0 * u * (t ** 2)
+        base = (u ** 3)[:, None] * p0 + (t ** 3)[:, None] * p3
+        rhs = pts - base
+        # Solve 2x2 normal equations per coordinate with 1e-10 Tikhonov damping
+        j = np.column_stack([b1, b2])
+        jtj = j.T @ j + 1e-10 * np.eye(2, dtype=np.float64)
+        ctrl = np.linalg.solve(jtj, j.T @ rhs)
+        p1 = ctrl[0]
+        p2 = ctrl[1]
+
+    pred = eval_cubic(p0, p1, p2, p3, t)
+    sse = float(np.sum((pts - pred) ** 2))
+    return (
+        (float(p0[0]), float(p0[1])),
+        (float(p1[0]), float(p1[1])),
+        (float(p2[0]), float(p2[1])),
+        (float(p3[0]), float(p3[1])),
+        sse,
+    )
 
 
-def _try_whole_shape_primitives(
-    pts: np.ndarray,
-    sigma_perp: np.ndarray,
-    lambda_mdl: float,
-) -> tuple[Primitive | None, float]:
-    """Evaluate closed Circle, Ellipse, and RoundedRect whole-shape primitives."""
-    if pts.shape[0] < 8:
-        return None, float("inf")
-
-    cx, cy, r = fit_circle_taubin_odf(pts)
-    circle = CirclePrimitive(center=(cx, cy), radius=r)
-
-    ecx, ecy, rx, ry, ang = fit_ellipse_odf(pts)
-    ellipse = EllipsePrimitive(center=(ecx, ecy), rx=rx, ry=ry, angle=ang)
-
-    rrect = fit_rounded_rect(pts)
-
-    best_prim: Primitive | None = None
-    best_cost = float("inf")
-    inv_var = 1.0 / np.maximum(sigma_perp * sigma_perp, 1e-4)
-    for prim in (circle, ellipse, rrect):
-        res = primitive_perp_residuals(prim, pts)
-        cost = 0.5 * float(np.sum((res * res) * inv_var)) + lambda_mdl * prim.bits
-        if cost < best_cost:
-            best_cost = cost
-            best_prim = prim
-    return best_prim, best_cost
-
-
-def solve_mdl_dp(
-    chain: RefinedChain,
-    prob_c0: np.ndarray,
-    w_max: int = 48,
-    lambda_mdl: float = 0.45,
-    eta_junc: float = 1.5,
-) -> FittedChain:
-    """Solve windowed O(N * W_max) Global MDL Dynamic Programming on a refined chain."""
-    pts = chain.points
-    sig = chain.sigma_perp
-    n = pts.shape[0]
+def merge_and_swap_loop(
+    pts: FloatArray,
+    breakpoints: list[int],
+    pinned_mask: list[bool],
+    stat_thresh_initial: float,
+    stat_thresh_final: float,
+    max_iterations: int,
+    is_closed: bool = True,
+) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float], bool]]:
+    """Run geometric stat_thresh DP merge/swap passes and return fitted Bezier segments."""
+    n = len(pts)
     if n < 2:
-        return FittedChain(primitives=[], total_cost=0.0, is_whole_shape=False)
-    if n == 2:
-        p0 = (float(pts[0, 0]), float(pts[0, 1]))
-        p1 = (float(pts[1, 0]), float(pts[1, 1]))
-        return FittedChain(
-            primitives=[LineSegment(p0=p0, p1=p1)],
-            total_cost=lambda_mdl * 32.0,
-            is_whole_shape=False,
-        )
+        return []
+    bps = sorted(set(breakpoints))
+    if not bps:
+        bps = [0]
 
-    # For closed cycles without locked vertices, cut at highest corner-probability vertex
-    whole_prim: Primitive | None = None
-    whole_cost = float("inf")
-    if chain.closed:
-        whole_prim, whole_cost = _try_whole_shape_primitives(pts, sig, lambda_mdl)
-        corner_scores = [_sample_prob(prob_c0, pts[k]) for k in range(n)]
-        cut = int(np.argmax(corner_scores))
-        pts = np.vstack([np.roll(pts, -cut, axis=0), pts[cut : cut + 1]])
-        sig = np.concatenate([np.roll(sig, -cut), sig[cut : cut + 1]])
-        n = pts.shape[0]
+    def get_slice(b0: int, b1: int) -> FloatArray:
+        if b1 > b0:
+            return pts[b0 : b1 + 1]
+        return np.vstack([pts[b0:], pts[: b1 + 1]])
 
-    moments = CurveMomentsPrefix(pts)
-    inv_var = 1.0 / np.maximum(sig * sig, 1e-4)
+    n_iter = max(1, max_iterations)
+    ratio = max(1.0, stat_thresh_final / max(stat_thresh_initial, 1e-12))
+    gamma = math.exp(math.log(ratio) / n_iter)
+    thresh = stat_thresh_initial
 
-    dp = np.full(n, float("inf"), dtype=np.float64)
-    dp[0] = 0.0
-    backptr: list[tuple[int, Primitive] | None] = [None] * n
+    for _ in range(n_iter):
+        # Merge adjacent segments if combined fit error increase < thresh
+        changed = True
+        while changed and len(bps) > (2 if is_closed else 2):
+            changed = False
+            m = len(bps)
+            for i in range(m):
+                if not is_closed and (i == 0 or i == m - 1):
+                    continue
+                b_mid = bps[i]
+                if pinned_mask[b_mid]:
+                    continue
+                b_prev = bps[(i - 1) % m]
+                b_next = bps[(i + 1) % m]
+                if b_prev == b_next:
+                    continue
+                _, _, _, _, err_a = fit_data_fixed_ends(get_slice(b_prev, b_mid))
+                _, _, _, _, err_b = fit_data_fixed_ends(get_slice(b_mid, b_next))
+                _, _, _, _, err_ab = fit_data_fixed_ends(get_slice(b_prev, b_next))
+                if err_ab - (err_a + err_b) <= thresh:
+                    bps.pop(i)
+                    changed = True
+                    break
 
-    junc_terms = [
-        -eta_junc * math.log(_sample_prob(prob_c0, pts[i])) if i > 0 else 0.0 for i in range(n)
-    ]
+        # Swap (slide) non-pinned breakpoints +/-1 to lower total SSE
+        m = len(bps)
+        for i in range(m):
+            if not is_closed and (i == 0 or i == m - 1):
+                continue
+            b_mid = bps[i]
+            if pinned_mask[b_mid]:
+                continue
+            b_prev = bps[(i - 1) % m]
+            b_next = bps[(i + 1) % m]
+            _, _, _, _, err0 = fit_data_fixed_ends(get_slice(b_prev, b_mid))
+            _, _, _, _, err1 = fit_data_fixed_ends(get_slice(b_mid, b_next))
+            best_err = err0 + err1
+            best_b = b_mid
+            for delta in (-1, 1):
+                cand = (b_mid + delta) % n
+                if cand == b_prev or cand == b_next:
+                    continue
+                _, _, _, _, ca = fit_data_fixed_ends(get_slice(b_prev, cand))
+                _, _, _, _, cb = fit_data_fixed_ends(get_slice(cand, b_next))
+                if ca + cb < best_err - 1e-12:
+                    best_err = ca + cb
+                    best_b = cand
+            bps[i] = best_b
+        thresh = min(stat_thresh_final, thresh * gamma)
 
-    for j in range(1, n):
-        i_start = max(0, j - w_max)
-        for i in range(i_start, j):
-            sub_pts = pts[i : j + 1]
-            sub_inv = inv_var[i : j + 1]
-            p0 = (float(sub_pts[0, 0]), float(sub_pts[0, 1]))
-            p1 = (float(sub_pts[-1, 0]), float(sub_pts[-1, 1]))
-            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
-            seg_len = math.hypot(dx, dy)
-            if seg_len < 1e-8:
-                line_res = np.hypot(sub_pts[:, 0] - p0[0], sub_pts[:, 1] - p0[1])
-            else:
-                nx, ny = -dy / seg_len, dx / seg_len
-                line_res = np.abs((sub_pts[:, 0] - p0[0]) * nx + (sub_pts[:, 1] - p0[1]) * ny)
-            junc_term = junc_terms[i]
-            line_cand = LineSegment(p0=p0, p1=p1)
-            if (
-                sub_pts.shape[0] < 4
-                or float(np.max(line_res)) < 0.25
-                or (j - i > 10 and (j - i) % 4 != 0)
-            ):
-                cands: list[Primitive] = [line_cand]
-            else:
-                cands = _fit_segment_candidates(pts, moments, i, j)
-            for cand in cands:
-                res = line_res if cand is line_cand else primitive_perp_residuals(cand, sub_pts)
-                data_term = 0.5 * float(np.sum((res * res) * sub_inv))
-                cand_cost = dp[i] + data_term + lambda_mdl * cand.bits + junc_term
-                if cand_cost < dp[j]:
-                    dp[j] = cand_cost
-                    backptr[j] = (i, cand)
-
-    piecewise_cost = float(dp[n - 1])
-    if whole_prim is not None and whole_cost <= piecewise_cost:
-        return FittedChain(primitives=[whole_prim], total_cost=whole_cost, is_whole_shape=True)
-
-    prims: list[Primitive] = []
-    curr = n - 1
-    while curr > 0 and backptr[curr] is not None:
-        prev_idx, prim = backptr[curr]  # type: ignore[misc]
-        prims.append(prim)
-        curr = prev_idx
-    prims.reverse()
-    return FittedChain(primitives=prims, total_cost=piecewise_cost, is_whole_shape=False)
+    segs: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float], bool]] = []
+    m = len(bps)
+    limit = m if is_closed else m - 1
+    for i in range(limit):
+        b0 = bps[i]
+        b1 = bps[(i + 1) % m]
+        p0, p1, p2, p3, _ = fit_data_fixed_ends(get_slice(b0, b1))
+        segs.append((p0, p1, p2, p3, not pinned_mask[b1]))
+    return segs
 
 
-__all__ = ["FittedChain", "solve_mdl_dp"]
+def solve_mdl_dp(pts: FloatArray, stat_thresh: float = 0.2) -> list[Fragment]:
+    """Compatibility helper returning Fragment list for a contour point array."""
+    n = len(pts)
+    if n < 2:
+        return []
+    bps = list(range(0, n, max(1, n // 4)))
+    pinned = [False] * n
+    pinned[0] = True
+    segs = merge_and_swap_loop(pts, bps, pinned, 1e-8, stat_thresh, 10, is_closed=True)
+    return [Fragment(start_offset=i, length=max(1, n // max(1, len(segs)))) for i in range(len(segs))]

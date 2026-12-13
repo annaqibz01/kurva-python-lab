@@ -1,234 +1,151 @@
-"""3-layer sub-pixel curve smoother with Taubin smoothing and G1 Bezier fitting."""
+"""Stage 5 ContourSmoother: 2x2 sub-pixel node initialization, 7-node corner puncturing, and 3-phase CG."""
 
 from __future__ import annotations
 
 import math
 
 import numpy as np
+from numpy.typing import NDArray
 
-from kurva_core.export.svg_planar_exporter import BezierSegment
-from kurva_core.topology.bezier_fitter import enforce_g1_joints, fit_subchain_recursive
-from kurva_core.topology.planar_graph import PlanarGraph, SharedEdge
+from kurva_core.inference.profile_presets import EngineParameters, get_profile_preset
+from kurva_core.solver.subpixel_lbfgs import run_polak_ribiere_cg_phase
+from kurva_core.topology.dcel import BoundaryGraph
+from kurva_core.topology.regions import CE_FLAG_PUNCTURED, NODE_FLAG_LOCKED, NODE_TYPE_BRANCH_OR_PUNCTURED
+from kurva_core.topology.subpixel_psf_renderer import compute_pixel_weights_qp
 
+FloatArray = NDArray[np.float64]
+IntArray = NDArray[np.int32]
 
-def bilinear_sample(field: np.ndarray, pts: np.ndarray) -> np.ndarray:
-    """Bilinearly sample (C, H, W) field at (N, 2) x,y coordinates."""
-    _, h, w = field.shape
-    xs = np.clip(pts[:, 0] - 0.5, 0.0, w - 1.0)
-    ys = np.clip(pts[:, 1] - 0.5, 0.0, h - 1.0)
-    x0 = np.floor(xs).astype(np.int32)
-    y0 = np.floor(ys).astype(np.int32)
-    x1 = np.minimum(x0 + 1, w - 1)
-    y1 = np.minimum(y0 + 1, h - 1)
-    wx = (xs - x0)[None, :]
-    wy = (ys - y0)[None, :]
-    vals = (
-        field[:, y0, x0] * (1.0 - wx) * (1.0 - wy)
-        + field[:, y0, x1] * wx * (1.0 - wy)
-        + field[:, y1, x0] * (1.0 - wx) * wy
-        + field[:, y1, x1] * wx * wy
-    )
-    return vals.T
+_SQRT2_4 = math.sqrt(2.0) / 4.0
 
 
-def _sample_scalar(grid: np.ndarray, x: float, y: float) -> float:
-    h, w = grid.shape
-    xi = int(np.clip(round(x - 0.5), 0, w - 1))
-    yi = int(np.clip(round(y - 0.5), 0, h - 1))
-    return float(grid[yi, xi])
+def initialize_node_positions(
+    graph: BoundaryGraph,
+    image_f: FloatArray,
+    label_map: IntArray,
+    seg_means: FloatArray,
+    perturbation_range: float = 0.01,
+    seed: int = 42,
+) -> None:
+    """Initialize sub-pixel node shifts from 2x2 surrounding pixels and lock margin nodes."""
+    h, w = image_f.shape[:2]
+    rng = np.random.default_rng(seed)
 
-
-def apply_subpixel_alpha_offset(
-    pts: np.ndarray,
-    alpha_field: np.ndarray | None,
-    oklab_L: np.ndarray | None,
-    *,
-    is_closed: bool,
-) -> np.ndarray:
-    """Shift interior crack-edge vertices using alpha_field and Oklab luminance ratios."""
-    out = pts.astype(np.float64, copy=True)
-    n = len(out)
-    if n < 3 or (alpha_field is None and oklab_L is None):
-        return out
-    h, w = alpha_field.shape if alpha_field is not None else oklab_L.shape
-    start_i = 0 if is_closed else 1
-    end_i = n if is_closed else n - 1
-    for i in range(start_i, end_i):
-        vx, vy = out[i]
-        if vx <= 0.0 or vx >= w or vy <= 0.0 or vy >= h:
+    for nd in graph.nodes:
+        if nd.is_deleted:
             continue
-        p_prev = pts[(i - 1) % n]
-        p_next = pts[(i + 1) % n]
-        tang = p_next - p_prev
-        t_len = float(np.hypot(tang[0], tang[1]))
-        if t_len < 1e-6:
+        ix = int(round(nd.init_x))
+        iy = int(round(nd.init_y))
+        if ix <= 1.1 or ix >= w - 1.1 or iy <= 1.1 or iy >= h - 1.1:
+            nd.flags |= NODE_FLAG_LOCKED
             continue
-        nx, ny = -tang[1] / t_len, tang[0] / t_len
-        delta = 0.0
-        if alpha_field is not None:
-            ap = _sample_scalar(alpha_field, vx + 0.5 * nx, vy + 0.5 * ny)
-            am = _sample_scalar(alpha_field, vx - 0.5 * nx, vy - 0.5 * ny)
-            delta += 0.8 * (ap - am)
-        if oklab_L is not None and abs(delta) < 0.05:
-            lp = _sample_scalar(oklab_L, vx + 0.8 * nx, vy + 0.8 * ny)
-            lm = _sample_scalar(oklab_L, vx - 0.8 * nx, vy - 0.8 * ny)
-            denom = lp - lm
-            if abs(denom) > 0.04:
-                x0, x1 = int(np.clip(vx - 1, 0, w - 1)), int(np.clip(vx, 0, w - 1))
-                y0, y1 = int(np.clip(vy - 1, 0, h - 1)), int(np.clip(vy, 0, h - 1))
-                l_avg = 0.25 * (
-                    float(oklab_L[y0, x0]) + float(oklab_L[y0, x1])
-                    + float(oklab_L[y1, x0]) + float(oklab_L[y1, x1])
-                )
-                delta += 0.45 * ((l_avg - 0.5 * (lp + lm)) / denom)
-        delta = float(np.clip(delta, -0.45, 0.45))
-        out[i, 0] = np.clip(vx + delta * nx, 0.0, float(w))
-        out[i, 1] = np.clip(vy + delta * ny, 0.0, float(h))
-    return out
+
+        # 2x2 surrounding pixels: (ix-1, iy-1), (ix, iy-1), (ix-1, iy), (ix, iy)
+        coords_2x2 = ((ix - 1, iy - 1), (ix, iy - 1), (ix - 1, iy), (ix, iy))
+        nids = [int(label_map[py, px]) for px, py in coords_2x2]
+        unique_ids = list(dict.fromkeys(nids))
+        if len(unique_ids) >= 2:
+            cols = [seg_means[uid].tolist() for uid in unique_ids[:9]]
+            fg_id = unique_ids[0]
+            fg_w: list[float] = []
+            for px, py in coords_2x2:
+                wts = compute_pixel_weights_qp(image_f[py, px], cols)
+                fg_w.append(wts[0] if wts else (1.0 if int(label_map[py, px]) == fg_id else 0.0))
+            w00, w10, w01, w11 = fg_w
+            dx = float(np.clip(_SQRT2_4 * ((w10 + w11) - (w00 + w01)), -0.333, 0.333))
+            dy = float(np.clip(_SQRT2_4 * ((w01 + w11) - (w00 + w10)), -0.333, 0.333))
+        else:
+            dx, dy = 0.0, 0.0
+
+        jx = float(rng.uniform(-perturbation_range, perturbation_range))
+        jy = float(rng.uniform(-perturbation_range, perturbation_range))
+        nd.x = float(np.clip(nd.init_x + dx + jx, 0.0, float(w)))
+        nd.y = float(np.clip(nd.init_y + dy + jy, 0.0, float(h)))
 
 
-def detect_locked_corners(
-    pts: np.ndarray,
-    sampled: np.ndarray | None,
-    *,
-    corner_angle_deg: float = 115.0,
-    is_closed: bool = False,
-) -> list[int]:
-    """Lock endpoints plus geometric corners fused with ONNX corner scores."""
-    n = len(pts)
-    if n <= 4:
-        return [0, n - 1] if n >= 2 else [0]
-    corners: set[int] = set()
-    if not is_closed:
-        corners.add(0)
-        corners.add(n - 1)
-    step = max(2, min(4, n // 8))
-    cos_thresh = math.cos(math.radians(180.0 - corner_angle_deg))
-    for i in range(0 if is_closed else step, n if is_closed else n - step):
-        v1 = pts[i] - pts[(i - step) % n]
-        v2 = pts[(i + step) % n] - pts[i]
-        n1, n2 = float(np.hypot(v1[0], v1[1])), float(np.hypot(v2[0], v2[1]))
-        if n1 < 1e-6 or n2 < 1e-6:
-            continue
-        cos_turn = float(np.clip((v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2), -1.0, 1.0))
-        geom_corner = cos_turn < cos_thresh
-        neural_score = 0.0
-        if sampled is not None and sampled.shape[1] >= 7:
-            neural_score = max(float(sampled[i, 5]), float(sampled[i, 6]))
-        if geom_corner or (neural_score >= 0.45 and cos_turn < 0.85):
-            corners.add(i)
-    if not corners:
-        corners.add(0)
-        corners.add(n - 1)
-    return sorted(corners)
+def extract_7node_corner_features(pts: list[tuple[float, float]], idx: int) -> list[float]:
+    """Extract 21-element geometric descriptor u[0..20] from a 7-node contour window."""
+    m = len(pts)
+    win = [pts[(idx + offset) % m] for offset in range(-3, 4)]
+    u = [0.0] * 21
+    p_c = win[3]
+    p_prev = win[2]
+    p_next = win[4]
+
+    e1 = (p_c[0] - p_prev[0], p_c[1] - p_prev[1])
+    e2 = (p_next[0] - p_c[0], p_next[1] - p_c[1])
+    l1 = max(math.hypot(e1[0], e1[1]), 1e-9)
+    l2 = max(math.hypot(e2[0], e2[1]), 1e-9)
+    cos_theta = max(-1.0, min(1.0, (e1[0] * e2[0] + e1[1] * e2[1]) / (l1 * l2)))
+    turn_angle = math.acos(cos_theta)
+
+    # Outer span turning angle
+    eo1 = (p_c[0] - win[0][0], p_c[1] - win[0][1])
+    eo2 = (win[6][0] - p_c[0], win[6][1] - p_c[1])
+    lo1 = max(math.hypot(eo1[0], eo1[1]), 1e-9)
+    lo2 = max(math.hypot(eo2[0], eo2[1]), 1e-9)
+    cos_outer = max(-1.0, min(1.0, (eo1[0] * eo2[0] + eo1[1] * eo2[1]) / (lo1 * lo2)))
+    outer_angle = math.acos(cos_outer)
+
+    u[0] = min(l1, l2) / max(l1, l2)
+    u[2] = abs(cos_theta)
+    u[6] = turn_angle
+    u[8] = abs(turn_angle - outer_angle)
+    u[15] = l1 + l2
+    u[16] = abs(l1 - l2) / max(l1 + l2, 1e-9)
+    return u
 
 
-def taubin_smooth_chain(
-    pts: np.ndarray,
-    locked: list[int],
-    *,
-    w: int,
-    h: int,
-    iters: int = 5,
-    lam: float = 0.5,
-    mu: float = -0.53,
-    is_closed: bool = False,
-) -> np.ndarray:
-    """Apply shrinkage-free two-step Taubin smoothing keeping locked vertices fixed."""
-    out = pts.astype(np.float64, copy=True)
-    n = len(out)
-    if n < 4:
-        return out
-    lock_mask = np.zeros(n, dtype=bool)
-    lock_mask[locked] = True
-    lock_mask |= (out[:, 0] <= 0.0) | (out[:, 0] >= w) | (out[:, 1] <= 0.0) | (out[:, 1] >= h)
-    for _ in range(iters):
-        for factor in (lam, mu):
-            nxt = out.copy()
-            for i in range(n):
-                if lock_mask[i] or (not is_closed and (i == 0 or i == n - 1)):
-                    continue
-                avg = 0.5 * (out[(i - 1) % n] + out[(i + 1) % n])
-                nxt[i] = out[i] + factor * (avg - out[i])
-            out = nxt
-    out[:, 0] = np.clip(out[:, 0], 0.0, float(w))
-    out[:, 1] = np.clip(out[:, 1], 0.0, float(h))
-    return out
-
-
-def smooth_and_fit_edge(
-    edge: SharedEdge,
-    *,
-    alpha_field: np.ndarray | None,
-    oklab_L: np.ndarray | None,
-    field: np.ndarray | None,
-    w: int,
-    h: int,
-    corner_angle_deg: float = 115.0,
-    bezier_tolerance_px: float = 0.60,
-    allow_primitive_snap: bool = True,
+def puncture_corners(
+    graph: BoundaryGraph,
+    flatness_thresh: float = 0.4,
+    corner_thresh: float = 1.0,
 ) -> int:
-    """Apply 3-layer sub-pixel smoothing and G1 Bezier fitting to one SharedEdge."""
-    pts = apply_subpixel_alpha_offset(edge.points, alpha_field, oklab_L, is_closed=edge.is_closed)
-    sampled = bilinear_sample(field, pts) if field is not None else None
-    corners = detect_locked_corners(
-        pts, sampled, corner_angle_deg=corner_angle_deg, is_closed=edge.is_closed
-    )
-    smoothed = taubin_smooth_chain(pts, corners, w=w, h=h, is_closed=edge.is_closed)
-    segs: list[BezierSegment] = []
-    snapped = 0
-    if edge.is_closed and len(corners) >= 1:
-        shifted = np.roll(smoothed, -corners[0], axis=0)
-        shifted = np.vstack([shifted, shifted[:1]])
-        rel_c = sorted(
-            set([0] + [(c - corners[0]) % len(smoothed) for c in corners] + [len(smoothed)])
-        )
-        for c0, c1 in zip(rel_c[:-1], rel_c[1:]):
-            if c1 > c0:
-                sub, sn = fit_subchain_recursive(
-                    shifted[c0 : c1 + 1],
-                    bezier_tolerance_px,
-                    allow_primitive_snap=allow_primitive_snap,
-                )
-                segs.extend(enforce_g1_joints(sub))
-                snapped += sn
-    else:
-        for c0, c1 in zip(corners[:-1], corners[1:]):
-            if c1 > c0:
-                sub, sn = fit_subchain_recursive(
-                    smoothed[c0 : c1 + 1],
-                    bezier_tolerance_px,
-                    allow_primitive_snap=allow_primitive_snap,
-                )
-                segs.extend(enforce_g1_joints(sub))
-                snapped += sn
-    edge.points = smoothed
-    edge.primitives = segs
-    return snapped
+    """Detect and puncture sharp corners (node_type = 3, ce_flags |= 1)."""
+    count = 0
+    for reg in graph.regions:
+        ces = reg.contour_elements
+        m = len(ces)
+        if m < 7:
+            continue
+        pts = [(graph.nodes[ce.node_idx].x, graph.nodes[ce.node_idx].y) for ce in ces]
+        for k, ce in enumerate(ces):
+            nd = graph.nodes[ce.node_idx]
+            if nd.is_branch_or_punctured:
+                ce.flags |= CE_FLAG_PUNCTURED
+                continue
+            u = extract_7node_corner_features(pts, k)
+            turn_angle = u[6]
+            flatness = u[8]
+            if turn_angle >= corner_thresh and flatness >= flatness_thresh:
+                nd.node_type = NODE_TYPE_BRANCH_OR_PUNCTURED
+                ce.flags |= CE_FLAG_PUNCTURED
+                count += 1
+    return count
 
 
-def smooth_planar_graph(
-    graph: PlanarGraph,
-    *,
-    alpha_field: np.ndarray | None = None,
-    oklab_L: np.ndarray | None = None,
-    field: np.ndarray | None = None,
-    corner_angle_deg: float = 115.0,
-    bezier_tolerance_px: float = 0.60,
-    allow_primitive_snap: bool = True,
-) -> int:
-    """Smooth every SharedEdge once so shared boundaries stay watertight."""
-    total_snapped = 0
-    for edge in graph.edges:
-        total_snapped += smooth_and_fit_edge(
-            edge,
-            alpha_field=alpha_field,
-            oklab_L=oklab_L,
-            field=field,
-            w=graph.width,
-            h=graph.height,
-            corner_angle_deg=corner_angle_deg,
-            bezier_tolerance_px=bezier_tolerance_px,
-            allow_primitive_snap=allow_primitive_snap,
-        )
-    return total_snapped
+def smooth_contours(
+    graph: BoundaryGraph,
+    image_f: FloatArray,
+    label_map: IntArray,
+    seg_means: FloatArray,
+    params: EngineParameters,
+) -> BoundaryGraph:
+    """Run Stage 5 ContourSmoother: 2x2 init + 3-phase CG + corner puncturing."""
+    initialize_node_positions(graph, image_f, label_map, seg_means, params.perturbation_range)
+    for phase_idx in range(3):
+        if params.do_puncture_corners[phase_idx]:
+            puncture_corners(graph, params.puncture_flatness_thresh, params.puncture_corner_thresh)
+        run_polak_ribiere_cg_phase(graph, image_f, params, phase_idx)
+    return graph
+
+
+def smooth_planar_graph(graph: BoundaryGraph, image_f: FloatArray | None = None) -> BoundaryGraph:
+    """Compatibility wrapper for smoothing a BoundaryGraph."""
+    params = get_profile_preset("logo_aa", 1)
+    img = np.ones((graph.height, graph.width, 4), dtype=np.float64) if image_f is None else image_f
+    for phase_idx in range(3):
+        if params.do_puncture_corners[phase_idx]:
+            puncture_corners(graph, params.puncture_flatness_thresh, params.puncture_corner_thresh)
+        run_polak_ribiere_cg_phase(graph, img, params, phase_idx)
+    return graph
