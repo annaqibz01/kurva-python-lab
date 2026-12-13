@@ -1,259 +1,184 @@
-"""Vision-distillation-ready cascading smart profile router."""
+"""Stage 1 ParameterClassifier: 20-feature extractor and clean-room profile router."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Literal, Protocol
 
 import numpy as np
-from PIL import Image
+from numpy.typing import NDArray
 
-from kurva_core.inference.profile_presets import ProfileName, ResolvedProfileName
+from kurva_core.color.signal import EdgeImage, SignalImage, compute_edge_image, compute_signal_image
+from kurva_core.inference.profile_presets import EngineParameters, get_profile_preset
 
-RoutingSource = Literal["manual", "onnx_distilled", "heuristic"]
-PROFILE_CLASSES: tuple[ResolvedProfileName, ...] = (
-    "logo",
-    "line_art",
-    "illustration",
-    "photo",
-)
-DEFAULT_ROUTER_ONNX = Path("models/kurva_v3/profile_router.onnx")
+FloatArray = NDArray[np.float64]
 
 
 @dataclass(frozen=True)
-class ProfileRoutingResult:
-    """Structured routing output for downstream quantization and metrics logging."""
+class ProfileClassification:
+    """Result of Stage 1 image profile routing."""
 
-    selected_profile: ResolvedProfileName
-    probabilities: dict[str, float]
-    confidence: float
-    source: RoutingSource
-    suggested_params: dict[str, float]
-    forensics: dict[str, float]
+    profile: str
+    quality: int
+    features: tuple[float, ...]
+    preset: EngineParameters
 
 
-class ProfileDetectorProtocol(Protocol):
-    """Protocol for pluggable profile detectors (heuristic or distilled vision model)."""
+def _compute_edge_profile(image_f: FloatArray) -> tuple[float, float, float]:
+    """Compute 6-pixel horizontal/vertical edge profile features p[2], p[3], p[4]."""
+    rgb = image_f[..., :3]
+    luma = 0.3 * rgb[..., 0] + 0.59 * rgb[..., 1] + 0.11 * rgb[..., 2]
+    h, w = luma.shape
+    taps = np.zeros(5, dtype=np.float64)
+    count = 0
 
-    def detect(self, image_srgb: np.ndarray) -> ProfileRoutingResult: ...
+    for axis_img in (luma, luma.T):
+        ah, aw = axis_img.shape
+        if aw < 6:
+            continue
+        diffs = np.abs(axis_img[:, 1:] - axis_img[:, :-1])
+        center_jump = diffs[:, 2 : aw - 3]
+        mask = center_jump > 0.1
+        if not np.any(mask):
+            continue
+        ys, xs = np.where(mask)
+        for y, x in zip(ys[:2048], xs[:2048]):
+            win = diffs[y, x : x + 5]
+            s = float(np.sum(win))
+            if s > 1e-9:
+                taps += win / s
+                count += 1
+
+    if count == 0:
+        return (0.0, 0.0, 1.0)
+    taps /= float(count)
+    return (
+        float(0.5 * (taps[0] + taps[4])),
+        float(0.5 * (taps[1] + taps[3])),
+        float(taps[2]),
+    )
 
 
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - np.max(logits)
-    exps = np.exp(shifted)
-    return exps / np.maximum(np.sum(exps), 1e-12)
-
-
-def _to_oklab_small(image_srgb: np.ndarray, max_side: int = 256) -> np.ndarray:
-    arr = np.asarray(image_srgb)
-    if arr.dtype != np.uint8:
-        arr = np.clip(arr * (255.0 if arr.max() <= 1.0 else 1.0), 0, 255).astype(np.uint8)
+def extract_20_profile_features(
+    image_f: FloatArray,
+    signal_img: SignalImage | None = None,
+    edge_img: EdgeImage | None = None,
+    labels: NDArray[np.int32] | None = None,
+) -> list[float]:
+    """Extract the 20 geometric and spectral profile features p[0..19]."""
+    arr = np.asarray(image_f, dtype=np.float64)
     h, w = arr.shape[:2]
-    scale = min(1.0, float(max_side) / float(max(h, w, 1)))
-    if scale < 1.0:
-        nh = max(16, int(round(h * scale)))
-        nw = max(16, int(round(w * scale)))
-        arr = np.asarray(Image.fromarray(arr).resize((nw, nh), Image.Resampling.BILINEAR))
-    srgb = arr[..., :3].astype(np.float32) / 255.0
-    lin = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
-    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
-    l_ = np.cbrt(np.maximum(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b, 0.0))
-    m_ = np.cbrt(np.maximum(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b, 0.0))
-    s_ = np.cbrt(np.maximum(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b, 0.0))
-    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
-    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
-    b_ch = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
-    return np.stack([L, a, b_ch], axis=-1).astype(np.float32)
+    n_px = float(max(1, h * w))
+
+    sig = compute_signal_image(arr) if signal_img is None else signal_img
+    edge = compute_edge_image(arr) if edge_img is None else edge_img
+
+    p0 = float(np.sqrt(max(0.0, float(np.mean(sig.map1)))))
+    p1 = float(np.sqrt(max(0.0, float(np.mean(sig.map2)))))
+    p2, p3, p4 = _compute_edge_profile(arr)
+
+    if labels is None:
+        quant = np.rint(np.clip(arr[..., :3], 0.0, 1.0) * 15.0).astype(np.int32)
+        labels_eff = quant[..., 0] * 256 + quant[..., 1] * 16 + quant[..., 2]
+    else:
+        labels_eff = labels
+
+    is_bnd = np.zeros((h, w), dtype=bool)
+    if h > 1:
+        diff_v = labels_eff[1:, :] != labels_eff[:-1, :]
+        is_bnd[1:, :] |= diff_v
+        is_bnd[:-1, :] |= diff_v
+    if w > 1:
+        diff_h = labels_eff[:, 1:] != labels_eff[:, :-1]
+        is_bnd[:, 1:] |= diff_h
+        is_bnd[:, :-1] |= diff_h
+
+    err_map = edge.edge_map_f
+    err_b = float(np.sum(err_map[is_bnd])) if np.any(is_bnd) else 0.0
+    err_i = float(np.sum(err_map[~is_bnd])) if np.any(~is_bnd) else 0.0
+    p5 = err_b / max(err_i + err_b, 1e-9)
+    p6 = float(np.mean(err_map))
+    p7 = float(np.mean(err_map[is_bnd])) if np.any(is_bnd) else 0.0
+    p8 = float(np.mean(err_map[~is_bnd])) if np.any(~is_bnd) else 0.0
+
+    num_segs = float(len(np.unique(labels_eff)))
+    p9 = n_px
+    p10 = num_segs
+    p11 = num_segs / n_px
+    p12 = num_segs / float(np.sqrt(n_px))
+
+    u8_rgb = np.rint(np.clip(arr[..., :3], 0.0, 1.0) * 255.0).astype(np.uint32)
+    packed = (u8_rgb[..., 0] << 16) | (u8_rgb[..., 1] << 8) | u8_rgb[..., 2]
+    p13 = float(len(np.unique(packed)))
+
+    flat_luma = (0.3 * arr[..., 0] + 0.59 * arr[..., 1] + 0.11 * arr[..., 2]).ravel()
+    centered = flat_luma - float(np.mean(flat_luma))
+    mu2 = float(np.mean(centered * centered))
+    mu4 = float(np.mean(centered * centered * centered * centered))
+    p14 = (mu4 / max(mu2 * mu2, 1e-12)) - 3.0 if mu2 > 1e-9 else 0.0
+    p15 = mu2
+    p16 = mu4
+
+    hist_bins = np.rint(np.clip(arr[..., :3], 0.0, 1.0) * 15.0).astype(np.int32)
+    h_idx = (hist_bins[..., 0] * 256 + hist_bins[..., 1] * 16 + hist_bins[..., 2]).ravel()
+    weights = edge.edge_weights.ravel()
+    tot_wt = max(float(np.sum(weights)), 1e-9)
+    bin_wts = np.bincount(h_idx, weights=weights, minlength=4096)
+    peak_mask = bin_wts >= 2.0
+    top_wt = float(np.sum(bin_wts[peak_mask]))
+    p17 = max(0.0, (tot_wt - top_wt) / tot_wt)
+    p18 = float(np.mean(sig.map1 > 0.02))
+    p19 = float(np.mean(sig.map2 > 0.005))
+
+    return [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19]
 
 
-def _box_mean_5x5(plane: np.ndarray) -> np.ndarray:
-    pad = np.pad(plane, 2, mode="edge")
-    acc = np.zeros_like(plane, dtype=np.float32)
-    h, w = plane.shape
-    for dy in range(5):
-        for dx in range(5):
-            acc += pad[dy : dy + h, dx : dx + w]
-    return acc / 25.0
+def classify_image_profile(features: list[float], ext: str = ".png") -> tuple[str, int]:
+    """Clean-room image profile classifier mapping 20 features to (profile, quality)."""
+    _ = ext.lower()
+    p0, p1, p2, p3, p4, p5, _p6, p7, p8, p9, _p10, p11, _p12, p13, _p14, p15, _p16, p17, p18, _p19 = features
 
+    # Photographic content: high color count, broad gradient energy, high interior error
+    if p13 > 2048.0 and (p8 > 0.002 or p17 > 0.25 or p18 > 0.08):
+        quality = 2 if p9 < 250_000.0 and p7 > 0.003 else 1
+        return ("photo", quality)
 
-class OnnxProfileDetector:
-    """Optional distilled vision router backed by models/kurva_v3/profile_router.onnx."""
+    # Sharp non-AA logos: crisp center step (p4 high, low skirt p2+p3) and low unique colors
+    if p4 >= 0.85 and p2 < 0.03 and p3 < 0.08 and p13 <= 256.0:
+        quality = 2 if p11 < 0.02 else 1
+        return ("logo", quality)
 
-    def __init__(self, model_path: Path | str = DEFAULT_ROUTER_ONNX) -> None:
-        self.model_path = Path(model_path)
-        self._session = None
+    # Anti-aliased logos and illustrations
+    if p13 <= 4096.0 or p5 >= 0.65 or p15 < 0.12:
+        if p0 < 0.18 and p1 < 0.02 and p13 <= 64.0:
+            return ("logo_aa", 0)
+        quality = 2 if (p7 >= 0.002 or p13 >= 128.0) else 1
+        return ("logo_aa", quality)
 
-    def is_available(self) -> bool:
-        return self.model_path.exists()
-
-    def _ensure_session(self) -> bool:
-        if self._session is not None:
-            return True
-        if not self.model_path.exists():
-            return False
-        try:
-            import onnxruntime as ort
-
-            self._session = ort.InferenceSession(
-                str(self.model_path), providers=["CPUExecutionProvider"]
-            )
-            return True
-        except Exception:
-            return False
-
-    def try_detect(self, image_srgb: np.ndarray) -> ProfileRoutingResult | None:
-        if not self._ensure_session() or self._session is None:
-            return None
-        arr = np.asarray(image_srgb)
-        if arr.dtype != np.uint8:
-            arr = np.clip(arr * (255.0 if arr.max() <= 1.0 else 1.0), 0, 255).astype(np.uint8)
-        resized = np.asarray(
-            Image.fromarray(arr[..., :3]).resize((224, 224), Image.Resampling.BILINEAR),
-            dtype=np.float32,
-        )
-        tensor = np.transpose(resized / 255.0, (2, 0, 1))[None, ...]
-        input_name = self._session.get_inputs()[0].name
-        logits = np.asarray(self._session.run(None, {input_name: tensor})[0], dtype=np.float32)
-        probs = _softmax(logits.reshape(-1)[:4])
-        prob_map = {cls: float(probs[i]) for i, cls in enumerate(PROFILE_CLASSES)}
-        best_idx = int(np.argmax(probs))
-        return ProfileRoutingResult(
-            selected_profile=PROFILE_CLASSES[best_idx],
-            probabilities=prob_map,
-            confidence=float(probs[best_idx]),
-            source="onnx_distilled",
-            suggested_params={},
-            forensics={"onnx_max_prob": float(probs[best_idx])},
-        )
-
-    def detect(self, image_srgb: np.ndarray) -> ProfileRoutingResult:
-        res = self.try_detect(image_srgb)
-        if res is not None:
-            return res
-        return HeuristicProfileDetector().detect(image_srgb)
-
-
-class HeuristicProfileDetector:
-    """Active-region local spatial-chromatic forensics detector."""
-
-    def detect(self, image_srgb: np.ndarray) -> ProfileRoutingResult:
-        oklab = _to_oklab_small(image_srgb, max_side=256)
-        gx = np.diff(oklab, axis=1, prepend=oklab[:, :1, :])
-        gy = np.diff(oklab, axis=0, prepend=oklab[:1, :, :])
-        grad = np.sqrt(np.sum(gx * gx + gy * gy, axis=-1))
-
-        border = np.concatenate(
-            [oklab[:2].reshape(-1, 3), oklab[-2:].reshape(-1, 3)], axis=0
-        )
-        bg_color = np.median(border, axis=0)
-        bg_dist = np.linalg.norm(oklab - bg_color[None, None, :], axis=-1)
-        bg_mask = (bg_dist < 0.045) & (grad < 0.025)
-        active = ~bg_mask
-        active_ratio = float(np.mean(active))
-        if active_ratio < 0.03:
-            active = np.ones(oklab.shape[:2], dtype=bool)
-            active_ratio = 1.0
-
-        act_lab = oklab[active]
-        act_grad = grad[active]
-        ramp_frac = float(np.mean((act_grad > 0.008) & (act_grad <= 0.06)))
-        step_frac = float(np.mean(act_grad > 0.08))
-        plateau_mask = act_grad <= 0.015
-        plateau_frac = float(np.mean(plateau_mask))
-        ramp_to_step = ramp_frac / (step_frac + 0.02)
-
-        bins_16 = np.unique(np.round(act_lab * 16.0).astype(np.int32), axis=0).shape[0]
-        bins_10 = np.unique(np.round(act_lab * 10.0).astype(np.int32), axis=0).shape[0]
-        plat_lab = act_lab[plateau_mask] if np.any(plateau_mask) else act_lab
-        plat_bins_10 = np.unique(np.round(plat_lab * 10.0).astype(np.int32), axis=0).shape[0]
-        l_dev = np.abs(oklab[..., 0] - _box_mean_5x5(oklab[..., 0]))
-        filament_density = float(np.mean(l_dev[active] > 0.06))
-        chroma_std = float(np.std(act_lab[:, 1]) + np.std(act_lab[:, 2]))
-
-        photo_score = (
-            4.0 * ramp_frac
-            + 0.55 * min(ramp_to_step, 8.0)
-            + 0.035 * min(float(bins_16), 140.0)
-            + 1.6 * filament_density * (1.0 if ramp_to_step > 1.5 else 0.0)
-        )
-        logo_score = (
-            2.8 * plateau_frac
-            + 2.4 * step_frac
-            + (2.4 if plat_bins_10 <= 5 else 0.0)
-            - 2.2 * max(0.0, ramp_frac - 0.25)
-            - 0.05 * max(0.0, float(plat_bins_10) - 6.0)
-        )
-        line_score = (
-            2.2 * plateau_frac
-            + 2.8 * filament_density
-            + (1.8 if (plat_bins_10 <= 4 and active_ratio < 0.40) else 0.0)
-            - 3.5 * ramp_frac
-            - 2.0 * chroma_std
-        )
-        illus_score = (
-            1.4 * plateau_frac
-            + 1.0 * ramp_frac
-            + (1.2 if (plat_bins_10 > 5 and bins_16 <= 60 and ramp_to_step <= 1.8) else 0.0)
-            + 1.5 * chroma_std
-        )
-
-        logits = np.array([logo_score, line_score, illus_score, photo_score], dtype=np.float32)
-        probs = _softmax(logits)
-        prob_map = {cls: float(probs[i]) for i, cls in enumerate(PROFILE_CLASSES)}
-        best_idx = int(np.argmax(probs))
-        forensics = {
-            "active_ratio": round(active_ratio, 4),
-            "ramp_fraction": round(ramp_frac, 4),
-            "step_fraction": round(step_frac, 4),
-            "plateau_fraction": round(plateau_frac, 4),
-            "ramp_to_step": round(ramp_to_step, 4),
-            "active_bins_16": float(bins_16),
-            "active_bins_10": float(bins_10),
-            "plateau_bins_10": float(plat_bins_10),
-            "filament_density": round(filament_density, 4),
-            "chroma_std": round(chroma_std, 4),
-        }
-        return ProfileRoutingResult(
-            selected_profile=PROFILE_CLASSES[best_idx],
-            probabilities=prob_map,
-            confidence=float(probs[best_idx]),
-            source="heuristic",
-            suggested_params={},
-            forensics=forensics,
-        )
+    return ("photo", 1)
 
 
 class SmartProfileRouter:
-    """Cascading router: manual override -> distilled ONNX -> active-region forensics."""
-
-    def __init__(
-        self,
-        onnx_detector: OnnxProfileDetector | None = None,
-        heuristic_detector: HeuristicProfileDetector | None = None,
-        onnx_min_confidence: float = 0.60,
-    ) -> None:
-        self.onnx_detector = onnx_detector or OnnxProfileDetector()
-        self.heuristic_detector = heuristic_detector or HeuristicProfileDetector()
-        self.onnx_min_confidence = float(onnx_min_confidence)
+    """Stage 1 router selecting EngineParameters from image features."""
 
     def route(
-        self, image_srgb: np.ndarray, profile: ProfileName = "auto"
-    ) -> ProfileRoutingResult:
-        """Route an image to the optimal vectorization profile."""
-        if profile != "auto":
-            probs = {cls: (1.0 if cls == profile else 0.0) for cls in PROFILE_CLASSES}
-            return ProfileRoutingResult(
-                selected_profile=profile,
-                probabilities=probs,
-                confidence=1.0,
-                source="manual",
-                suggested_params={},
-                forensics={},
-            )
+        self,
+        image_f: FloatArray,
+        ext: str = ".png",
+        quality_override: int | None = None,
+    ) -> ProfileClassification:
+        """Analyze image_f and return routed profile and EngineParameters."""
+        feats = extract_20_profile_features(image_f)
+        profile, quality = classify_image_profile(feats, ext=ext)
+        if quality_override is not None:
+            quality = max(0, min(2, int(quality_override)))
+        preset = get_profile_preset(profile, quality)
+        return ProfileClassification(
+            profile=profile,
+            quality=quality,
+            features=tuple(feats),
+            preset=preset,
+        )
 
-        onnx_res = self.onnx_detector.try_detect(image_srgb)
-        if onnx_res is not None and onnx_res.confidence >= self.onnx_min_confidence:
-            return onnx_res
 
-        return self.heuristic_detector.detect(image_srgb)
+class OnnxProfileDetector(SmartProfileRouter):
+    """Compatibility wrapper for profile routing."""
