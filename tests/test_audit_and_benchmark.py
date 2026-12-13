@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import time
+from pathlib import Path
+
 import kurva_robust
 import numpy as np
 
@@ -40,26 +44,56 @@ def test_preset1_logo_non_aa_topology_and_selfx() -> None:
 
 
 def test_preset2_logo_aa_compound_hole_and_hairline() -> None:
-    """Preset 2 (Logo AA): hairline seam, compound hole fill-rule, and high SSIM."""
+    """Preset 2 (Logo AA): hairline seam, compound hole fill-rule, high PSNR/SSIM, and fast Rust CG."""
     img = make_logo_aa(24)
+    t0 = time.perf_counter()
     res = vectorize_image(img, config=PipelineConfig(profile="logo_aa", quality=1))
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 2500.0
     assert 'stroke-width="0.09375"' in res.svg
     assert 'fill-rule="evenodd"' in res.svg
     assert count_self_intersections(res.curves) == 0
     ref_f = img.astype(np.float64) / 255.0
     rast = rasterize_svg_scanline(res.svg, 24, 24, supersample=2)
-    assert compute_ssim(ref_f, rast) > 0.65
-    assert compute_psnr(ref_f, rast) > 14.0
+    assert compute_ssim(ref_f, rast) > 0.88
+    assert compute_psnr(ref_f, rast) > 24.0
 
 
 def test_preset3_photo_halo_bounded_mse() -> None:
-    """Preset 3 (Photo): Oklab quantization and bounded reconstruction MSE."""
+    """Preset 3 (Photo): calibrated Potts merging preserves tonal regions with SelfX == 0."""
     img = make_photo_halo(24)
     res = vectorize_image(img, config=PipelineConfig(profile="photo", quality=1))
-    assert res.palette.k >= 2
+    paths, _ = count_svg_primitives(res.svg)
+    assert paths >= 6
+    assert count_self_intersections(res.curves) == 0
     ref_f = img.astype(np.float64) / 255.0
     rast = rasterize_svg_scanline(res.svg, 24, 24, supersample=2)
-    assert compute_mse(ref_f, rast) < 0.05
+    assert compute_mse(ref_f, rast) < 0.02
+    assert compute_ssim(ref_f, rast) > 0.45
+
+
+def test_benchmark_svg_export_outputs(tmp_path: Path) -> None:
+    """Verify Pareto benchmark writes valid SVG and summary.json artifacts."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "run_pareto_benchmark",
+        Path(__file__).resolve().parents[1] / "benchmarks" / "run_pareto_benchmark.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    rows = mod.run_benchmark(quick=True, output_dir=tmp_path)
+    assert len(rows) == 3
+    for name in ("logo_non_aa", "logo_aa", "photo"):
+        svg_path = tmp_path / f"{name}.svg"
+        assert svg_path.exists()
+        assert "<svg" in svg_path.read_text(encoding="utf-8")
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert len(summary) == 3
 
 
 def test_rust_simplex_qp_degenerate_and_shoelace_cw() -> None:

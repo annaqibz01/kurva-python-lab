@@ -1,6 +1,9 @@
 //! Exact geometric predicates, active-set simplex QP, and Shoelace cell-clipping rasterizer.
 
 mod clip_geom;
+mod dirty_render;
+mod gen_model;
+mod prior_eval;
 mod shoelace_clip;
 mod simplex_qp;
 
@@ -73,6 +76,63 @@ fn rasterize_shoelace_e_gen(
     )
 }
 
+/// Run Polak-Ribiere CG phase with AngularPrior, AirPressure, and hole-aware GenerativeModel.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn run_cg_phase_rust(
+    width: usize,
+    height: usize,
+    orig_rgba_flat: Vec<f64>,
+    coords: Vec<(f64, f64)>,
+    init_coords: Vec<(f64, f64)>,
+    locked: Vec<bool>,
+    region_loops: Vec<Vec<usize>>,
+    region_colors: Vec<[f64; 4]>,
+    region_parents: Vec<isize>,
+    region_pixel_counts: Vec<usize>,
+    region_punctured: Vec<Vec<bool>>,
+    meas_type: i32,
+    w_prior: f64,
+    w_len_pen: f64,
+    w_air: f64,
+    anti_inv_meas: f64,
+    anti_inv_prior: f64,
+    cg_restart: usize,
+    cg_max_iter: usize,
+    cg_min_iter: usize,
+    cg_step_frac: f64,
+    cg_max_step: f64,
+    cg_rel_tol: f64,
+    cg_abs_tol: f64,
+) -> Vec<(f64, f64)> {
+    gen_model::run_cg_phase_native(
+        width,
+        height,
+        &orig_rgba_flat,
+        &coords,
+        &init_coords,
+        &locked,
+        &region_loops,
+        &region_colors,
+        &region_parents,
+        &region_pixel_counts,
+        &region_punctured,
+        meas_type,
+        w_prior,
+        w_len_pen,
+        w_air,
+        anti_inv_meas,
+        anti_inv_prior,
+        cg_restart,
+        cg_max_iter,
+        cg_min_iter,
+        cg_step_frac,
+        cg_max_step,
+        cg_rel_tol,
+        cg_abs_tol,
+    )
+}
+
 #[pymodule]
 fn kurva_robust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(orient2d, m)?)?;
@@ -80,5 +140,6 @@ fn kurva_robust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(simplex_qp_solve, m)?)?;
     m.add_function(wrap_pyfunction!(simplex_qp_batch, m)?)?;
     m.add_function(wrap_pyfunction!(rasterize_shoelace_e_gen, m)?)?;
+    m.add_function(wrap_pyfunction!(run_cg_phase_rust, m)?)?;
     Ok(())
 }
