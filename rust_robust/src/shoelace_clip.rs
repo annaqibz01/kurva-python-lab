@@ -127,8 +127,8 @@ pub fn rasterize_regions_shoelace(
                 for (ei, nx, ny, s_mid) in grads {
                     let na = loop_ids[ei];
                     let nb = loop_ids[(ei + 1) % m];
-                    let gx = 0.5 * d_cov * nx;
-                    let gy = 0.5 * d_cov * ny;
+                    let gx = d_cov * nx;
+                    let gy = d_cov * ny;
                     node_grad[na].0 += (1.0 - s_mid) * gx;
                     node_grad[na].1 += (1.0 - s_mid) * gy;
                     node_grad[nb].0 += s_mid * gx;

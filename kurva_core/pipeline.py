@@ -114,11 +114,13 @@ def vectorize_image(
         palette = quantize_image_oklab(img_f, cost_per_color=params.cost_per_color)
         tc.put("palette", pal_tok, palette)
 
-    # Stage 2: Potts region merging
-    seg_tok = (pal_tok, params.lambda_pre, params.lambda_initial, params.lambda_final, params.min_num_pixels)
+    # Stage 2: Potts region merging (photo profiles start from QuadTree blocks)
+    is_photo = params.image_type_code in (6, 7, 8)
+    seg_tok = (pal_tok, params.lambda_pre, params.lambda_initial, params.lambda_final, params.min_num_pixels, is_photo)
     labels = tc.get("segmentation", seg_tok)
     if labels is None:
-        labels = segment_pixels_potts(img_f, params, palette_labels=palette.labels)
+        pal_init = None if is_photo else palette.labels
+        labels = segment_pixels_potts(img_f, params, palette_labels=pal_init)
         tc.put("segmentation", seg_tok, labels)
 
     # Stage 3: Sub-pixel de-blending
@@ -134,6 +136,7 @@ def vectorize_image(
     graph = tc.get("contour_smoothing", smooth_tok)
     if graph is None:
         graph = trace_boundary_graph(clean_labels, img_f, decimate=True)
+        build_containment_dag(graph)
         graph = smooth_contours(graph, img_f, clean_labels, seg_means, params)
         tc.put("contour_smoothing", smooth_tok, graph)
 

@@ -13,6 +13,7 @@ from kurva_core.inference.profile_presets import EngineParameters
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int32]
+_OKLAB_WARD_SCALE = 50.0
 
 
 def quadtree_presegment(image_f: FloatArray, lambda_pre: float, max_block: int = 16) -> IntArray:
@@ -58,10 +59,10 @@ def compute_merge_metric(
     size_penalty_weight: float = 0.0,
     size_penalty_power: float = 1.0,
 ) -> float:
-    """Compute Potts merge cost delta_E(s1, s2) with optional size penalty."""
+    """Compute scaled Potts merge cost delta_E(s1, s2) in Oklab space with optional size penalty."""
     n_tot = n1 + n2
     s_tot = s1 + s2
-    ward = (
+    ward = _OKLAB_WARD_SCALE * (
         float(np.dot(s1, s1)) / max(n1, 1)
         + float(np.dot(s2, s2)) / max(n2, 1)
         - float(np.dot(s_tot, s_tot)) / max(n_tot, 1)
@@ -69,8 +70,7 @@ def compute_merge_metric(
     if size_penalty_weight == 0.0:
         return ward
     p = size_penalty_power
-    pen = size_penalty_weight * ((n1 ** -p) + (n2 ** -p) - (n_tot ** -p))
-    return ward - pen
+    return ward - size_penalty_weight * ((n1 ** -p) + (n2 ** -p) - (n_tot ** -p))
 
 
 def would_change_topology(labels: IntArray, y: int, x: int, new_label: int) -> bool:
@@ -145,53 +145,39 @@ def segment_pixels_potts(
     edges = _adjacent_pairs(labels)
     heap: list[tuple[float, int, int]] = []
     for u, v in edges:
-        cost = compute_merge_metric(
-            sums[u], counts[u], sums[v], counts[v], params.size_penalty_weight, params.size_penalty_power
-        )
+        cost = compute_merge_metric(sums[u], counts[u], sums[v], counts[v], params.size_penalty_weight, params.size_penalty_power)
         heapq.heappush(heap, (cost, u, v))
-
-    for it in range(n_iter):
+    for _ in range(n_iter):
         merged_any = False
         requeue: list[tuple[float, int, int]] = []
         while heap and heap[0][0] < lam:
-            cost, u, v = heapq.heappop(heap)
+            _, u, v = heapq.heappop(heap)
             ru, rv = find(u), find(v)
             if ru == rv:
                 continue
-            cur_cost = compute_merge_metric(
-                sums[ru], counts[ru], sums[rv], counts[rv], params.size_penalty_weight, params.size_penalty_power
-            )
+            cur_cost = compute_merge_metric(sums[ru], counts[ru], sums[rv], counts[rv], params.size_penalty_weight, params.size_penalty_power)
             if cur_cost >= lam:
                 requeue.append((cur_cost, ru, rv))
                 continue
             if counts[ru] < counts[rv]:
                 ru, rv = rv, ru
-            parent[rv] = ru
-            sums[ru] = sums[ru] + sums[rv]
-            counts[ru] += counts[rv]
-            counts[rv] = 0
-            merged_any = True
+            parent[rv], sums[ru], counts[ru], counts[rv], merged_any = ru, sums[ru] + sums[rv], counts[ru] + counts[rv], 0, True
         for item in requeue:
             heapq.heappush(heap, item)
         lam = min(params.lambda_final, lam * gamma)
         if not merged_any and lam >= params.lambda_final:
             break
-
     lut = np.array([find(i) for i in range(len(parent))], dtype=np.int32)
     labels = lut[labels]
     labels, sums, counts = _relabel_contiguous(labels, oklab)
-
     if params.min_num_pixels > 0:
         labels = _enforce_min_pixels(labels, sums, counts, params.min_num_pixels)
         labels, sums, counts = _relabel_contiguous(labels, oklab)
-
     if params.use_over_seg_diag_extr:
         _perform_diagonal_extrusions(labels, oklab)
-
     if params.color_cluster_margin > 0.0:
         labels = _snap_small_segments(labels, sums, counts, params.color_cluster_margin)
         labels, _, _ = _relabel_contiguous(labels, oklab)
-
     return labels
 
 

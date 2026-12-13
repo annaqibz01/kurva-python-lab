@@ -162,73 +162,48 @@ def run_polak_ribiere_cg_phase(
     params: EngineParameters,
     phase_idx: int,
 ) -> None:
-    """Execute one phase of Polak-Ribiere CG with backtracking/quadratic line search."""
-    if not params.is_enabled[phase_idx]:
+    """Execute one phase of Polak-Ribiere CG via the compiled Rust GenerativeModel kernel."""
+    if not params.is_enabled[phase_idx] or len(graph.nodes) == 0:
         return
     cfg: OptimizerPhaseSettings = params.phases[phase_idx]
-    w_prior = params.prior_strengths[phase_idx]
-    w_len_pen = params.length_penalty_weights[phase_idx]
-    meas_type = params.measurement_types[phase_idx]
-
-    n_nodes = len(graph.nodes)
-    if n_nodes == 0:
-        return
-
-    coords = np.array([[nd.x, nd.y] for nd in graph.nodes], dtype=np.float64)
-    init_coords = np.array([[nd.init_x, nd.init_y] for nd in graph.nodes], dtype=np.float64)
-    locked = np.array([nd.is_locked or nd.is_deleted for nd in graph.nodes], dtype=bool)
+    coords = [(float(nd.x), float(nd.y)) for nd in graph.nodes]
+    init_coords = [(float(nd.init_x), float(nd.init_y)) for nd in graph.nodes]
+    locked = [bool(nd.is_locked or nd.is_deleted) for nd in graph.nodes]
 
     orig_flat = image_f.reshape(-1).tolist() if image_f.size > 0 else []
-    region_loops = [[ce.node_idx for ce in r.contour_elements] for r in graph.regions if len(r.contour_elements) >= 3]
-    region_colors = [list(r.rgba_f) for r in graph.regions if len(r.contour_elements) >= 3]
+    active_regs = [r for r in graph.regions if len(r.contour_elements) >= 3]
+    id_to_idx = {r.region_id: idx for idx, r in enumerate(active_regs)}
+    region_loops = [[ce.node_idx for ce in r.contour_elements] for r in active_regs]
+    region_colors = [list(r.rgba_f) for r in active_regs]
+    region_parents = [id_to_idx.get(r.parent_region_id, -1) for r in active_regs]
+    region_counts = [int(r.pixel_count) for r in active_regs]
+    region_punctured = [[(ce.flags & CE_FLAG_PUNCTURED) != 0 for ce in r.contour_elements] for r in active_regs]
 
-    f_val, g = _eval_objective(
-        coords, init_coords, graph, orig_flat, region_loops, region_colors,
-        meas_type, w_prior, w_len_pen, params, locked
+    out = kurva_robust.run_cg_phase_rust(
+        graph.width,
+        graph.height,
+        orig_flat,
+        coords,
+        init_coords,
+        locked,
+        region_loops,
+        region_colors,
+        region_parents,
+        region_counts,
+        region_punctured,
+        int(params.measurement_types[phase_idx]),
+        float(params.prior_strengths[phase_idx]),
+        float(params.length_penalty_weights[phase_idx]),
+        float(params.air_pressure_weight),
+        float(params.anti_inv_pot_meas_scale),
+        float(params.anti_inv_pot_prior_scale),
+        int(cfg.cg_iter_for_restart),
+        int(cfg.cg_max_iter),
+        int(cfg.cg_min_iter),
+        float(cfg.cg_step_fraction),
+        float(cfg.cg_max_step_size),
+        float(cfg.cg_rel_tol),
+        float(cfg.cg_abs_tol),
     )
-    d = -g.copy()
-    g_prev = g.copy()
-
-    for it in range(cfg.cg_max_iter):
-        g_norm = float(np.linalg.norm(g))
-        if it >= cfg.cg_min_iter and g_norm <= cfg.cg_abs_tol:
-            break
-
-        step_norm = float(np.max(np.linalg.norm(d, axis=1)))
-        d_dir = d * (cfg.cg_max_step_size / step_norm) if step_norm > cfg.cg_max_step_size else d
-
-        alpha = cfg.cg_step_fraction
-        accepted = False
-        for _ in range(6):
-            cand = coords + alpha * d_dir
-            cand[:, 0] = np.clip(cand[:, 0], 0.0, float(graph.width))
-            cand[:, 1] = np.clip(cand[:, 1], 0.0, float(graph.height))
-            f_new, g_new = _eval_objective(
-                cand, init_coords, graph, orig_flat, region_loops, region_colors,
-                meas_type, w_prior, w_len_pen, params, locked
-            )
-            if f_new <= f_val:
-                rel = abs(f_val - f_new) / max(abs(f_val), 1.0)
-                coords, f_val, g = cand, f_new, g_new
-                accepted = True
-                if it >= cfg.cg_min_iter and rel < cfg.cg_rel_tol:
-                    for i, nd in enumerate(graph.nodes):
-                        nd.x, nd.y = float(coords[i, 0]), float(coords[i, 1])
-                    return
-                break
-            alpha *= 0.5
-
-        if not accepted:
-            d = -g.copy()
-            continue
-
-        if (it + 1) % max(1, cfg.cg_iter_for_restart) == 0:
-            beta = 0.0
-        else:
-            denom = max(float(np.sum(g_prev * g_prev)), 1e-12)
-            beta = max(0.0, float(np.sum(g * (g - g_prev))) / denom)
-        d = -g + beta * d
-        g_prev = g.copy()
-
     for i, nd in enumerate(graph.nodes):
-        nd.x, nd.y = float(coords[i, 0]), float(coords[i, 1])
+        nd.x, nd.y = float(out[i][0]), float(out[i][1])
