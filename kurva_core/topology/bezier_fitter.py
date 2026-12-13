@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from kurva_core.inference.profile_presets import EngineParameters
-from kurva_core.solver.mdl_dp import merge_and_swap_loop
+from kurva_core.solver.mdl_dp import merge_and_swap_with_bps
 from kurva_core.topology.dcel import BoundaryGraph
 from kurva_core.topology.regions import CE_FLAG_PUNCTURED, CurveReference
 
@@ -47,8 +47,12 @@ def _enforce_smooth_tangents(segs: list[CubicBezierSegment], weight: float = 0.5
         if l_avg < 1e-6:
             continue
         u_avg = (avg[0] / l_avg, avg[1] / l_avg)
-        blend_in = ((1.0 - weight) * u_in[0] + weight * u_avg[0], (1.0 - weight) * u_in[1] + weight * u_avg[1])
-        blend_out = ((1.0 - weight) * u_out[0] + weight * u_avg[0], (1.0 - weight) * u_out[1] + weight * u_avg[1])
+        b_in = ((1.0 - weight) * u_in[0] + weight * u_avg[0], (1.0 - weight) * u_in[1] + weight * u_avg[1])
+        b_out = ((1.0 - weight) * u_out[0] + weight * u_avg[0], (1.0 - weight) * u_out[1] + weight * u_avg[1])
+        lb_in = max(math.hypot(b_in[0], b_in[1]), 1e-12)
+        lb_out = max(math.hypot(b_out[0], b_out[1]), 1e-12)
+        blend_in = (b_in[0] / lb_in, b_in[1] / lb_in)
+        blend_out = (b_out[0] / lb_out, b_out[1] / lb_out)
         s_a.p2 = (s_a.p3[0] - l_in * blend_in[0], s_a.p3[1] - l_in * blend_in[1])
         s_b.p1 = (s_b.p0[0] + l_out * blend_out[0], s_b.p0[1] + l_out * blend_out[1])
 
@@ -76,7 +80,7 @@ def fit_region_beziers(
             step = max(1, m // 4)
             bps = sorted(set(bps + list(range(0, m, step))))
 
-        raw_segs = merge_and_swap_loop(
+        raw_segs, final_bps = merge_and_swap_with_bps(
             pts,
             bps,
             pinned,
@@ -91,8 +95,8 @@ def fit_region_beziers(
 
         reg.curve_refs = []
         for idx, _seg in enumerate(segs):
-            ce_a = bps[idx % len(bps)]
-            ce_b = bps[(idx + 1) % len(bps)]
+            ce_a = final_bps[idx % len(final_bps)]
+            ce_b = final_bps[(idx + 1) % len(final_bps)]
             reg.curve_refs.append(
                 CurveReference(
                     curve_idx=curve_counter,

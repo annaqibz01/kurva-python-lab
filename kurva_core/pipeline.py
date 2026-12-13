@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -60,6 +60,7 @@ class PipelineConfig:
     flatten_alpha: bool = True
     hairline_seam: bool = True
     group_by_color: bool = False
+    stat_thresh_final: float | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,8 @@ def vectorize_image(
             custom_s1=cfg.custom_s1,
             custom_s2=cfg.custom_s2,
         )
+    if cfg.stat_thresh_final is not None:
+        params = replace(params, stat_thresh_final=cfg.stat_thresh_final)
 
     pal_tok = (img_sig, params.cost_per_color)
     palette = tc.get("palette", pal_tok)

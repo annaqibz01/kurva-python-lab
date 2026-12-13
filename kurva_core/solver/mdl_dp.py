@@ -82,7 +82,7 @@ def fit_data_fixed_ends(
     )
 
 
-def merge_and_swap_loop(
+def merge_and_swap_with_bps(
     pts: FloatArray,
     breakpoints: list[int],
     pinned_mask: list[bool],
@@ -90,8 +90,11 @@ def merge_and_swap_loop(
     stat_thresh_final: float,
     max_iterations: int,
     is_closed: bool = True,
-) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float], bool]]:
-    """Run geometric stat_thresh DP merge/swap passes and return fitted Bezier segments."""
+) -> tuple[
+    list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float], bool]],
+    list[int],
+]:
+    """Run geometric stat_thresh DP merge/swap passes and return (fitted Bezier segments, final breakpoints)."""
     n = len(pts)
     if n < 2:
         return []
@@ -167,6 +170,22 @@ def merge_and_swap_loop(
         b1 = bps[(i + 1) % m]
         p0, p1, p2, p3, _ = fit_data_fixed_ends(get_slice(b0, b1))
         segs.append((p0, p1, p2, p3, not pinned_mask[b1]))
+    return segs, bps
+
+
+def merge_and_swap_loop(
+    pts: FloatArray,
+    breakpoints: list[int],
+    pinned_mask: list[bool],
+    stat_thresh_initial: float,
+    stat_thresh_final: float,
+    max_iterations: int,
+    is_closed: bool = True,
+) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float], bool]]:
+    """Run geometric stat_thresh DP merge/swap passes and return fitted Bezier segments."""
+    segs, _ = merge_and_swap_with_bps(
+        pts, breakpoints, pinned_mask, stat_thresh_initial, stat_thresh_final, max_iterations, is_closed=is_closed
+    )
     return segs
 
 

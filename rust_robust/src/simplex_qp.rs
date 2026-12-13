@@ -210,4 +210,15 @@ mod tests {
             assert!(val >= 0.0);
         }
     }
+
+    #[test]
+    fn test_qp_degenerate_identical_colors() {
+        let same = [[0.3, 0.6, 0.9, 1.0]; 6];
+        let w = solve_simplex_qp_slice([0.3, 0.6, 0.9, 1.0], &same);
+        let sum: f64 = w.iter().take(6).sum();
+        assert!((sum - 1.0).abs() < 1e-9);
+        for &val in w.iter().take(6) {
+            assert!(val >= 0.0);
+        }
+    }
 }
