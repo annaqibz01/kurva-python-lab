@@ -41,7 +41,7 @@ pub fn clip_polygon_to_cell(
             grads.push((e.orig_edge, e.y1 - e.y0, -(e.x1 - e.x0), s_mid));
         }
     }
-    let area = (0.5 * area2).clamp(0.0, 1.0);
+    let area = (0.5 * area2.abs()).clamp(0.0, 1.0);
     let sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
     for g in &mut grads {
         g.1 *= sign;
@@ -158,5 +158,9 @@ mod tests {
         let big = [(-0.5, -0.5), (1.5, -0.5), (1.5, 1.5), (-0.5, 1.5)];
         let (a_big, _) = clip_polygon_to_cell(&big, 0.0, 0.0);
         assert!((a_big - 1.0).abs() < 1e-12);
+
+        let sq_cw = [(0.25, 0.25), (0.25, 0.75), (0.75, 0.75), (0.75, 0.25)];
+        let (a_cw, _) = clip_polygon_to_cell(&sq_cw, 0.0, 0.0);
+        assert!((a_cw - 0.25).abs() < 1e-12);
     }
 }

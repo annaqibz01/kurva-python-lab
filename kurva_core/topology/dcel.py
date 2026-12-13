@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.ndimage import label as cc_label
 
 from kurva_core.topology.regions import (
     NODE_FLAG_DELETED,
@@ -97,12 +98,25 @@ def remove_redundant_nodes(graph: BoundaryGraph) -> None:
             region.contour_node_ids = [ce.node_idx for ce in kept_ces]
 
 
+def _relabel_connected(label_map: IntArray) -> IntArray:
+    """Ensure every 4-connected component has a unique region ID."""
+    out = np.zeros_like(label_map, dtype=np.int32)
+    next_id = 0
+    for uid in np.unique(label_map):
+        comp, n_comp = cc_label(label_map == uid)
+        for c in range(1, n_comp + 1):
+            out[comp == c] = next_id
+            next_id += 1
+    return out
+
+
 def trace_boundary_graph(
     label_map: IntArray,
     image_f: NDArray[np.float64],
     decimate: bool = True,
 ) -> BoundaryGraph:
     """Enumerate lattice boundary nodes, trace closed region contours, and decimate staircases."""
+    label_map = _relabel_connected(label_map)
     h, w = label_map.shape
     regions = build_merged_regions(label_map, image_f)
     reg_by_id = {r.region_id: r for r in regions}

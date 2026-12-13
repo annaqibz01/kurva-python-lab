@@ -171,21 +171,24 @@ def run_subpixel_deblending(
 
     costs = np.zeros((h, w), dtype=np.float64)
     ys, xs = np.where(bnd_mask)
-    for y, x in zip(ys.tolist(), xs.tolist()):
-        nids = _neighbor_ids(out_labels, y, x, radius=radius)
-        cols = [seg_means[nid].tolist() for nid in nids]
-        wts = compute_pixel_weights_qp(image_f[y, x], cols)
-        mix = np.zeros(4, dtype=np.float64)
-        for wt, nid in zip(wts, nids):
-            mix += wt * seg_means[nid]
-        costs[y, x] = compute_pixel_cost(
-            image_f[y, x],
-            mix,
-            wts[0] if wts else 1.0,
-            params.self_weight_eps,
-            params.self_weight_penalty_low,
-            params.self_weight_penalty_high,
-        )
+    if len(ys) > 0:
+        yx_list = list(zip(ys.tolist(), xs.tolist()))
+        nids_list = [_neighbor_ids(out_labels, y, x, radius=radius) for y, x in yx_list]
+        px_list = [[float(image_f[y, x, c]) for c in range(4)] for y, x in yx_list]
+        cols_list = [[[float(seg_means[nid, c]) for c in range(4)] for nid in nids] for nids in nids_list]
+        wts_batch = kurva_robust.simplex_qp_batch(px_list, cols_list)
+        for (y, x), nids, wts in zip(yx_list, nids_list, wts_batch):
+            mix = np.zeros(4, dtype=np.float64)
+            for wt, nid in zip(wts, nids):
+                mix += wt * seg_means[nid]
+            costs[y, x] = compute_pixel_cost(
+                image_f[y, x],
+                mix,
+                wts[0] if wts else 1.0,
+                params.self_weight_eps,
+                params.self_weight_penalty_low,
+                params.self_weight_penalty_high,
+            )
 
     # Beach sliver absorption: 0-interior segments with low 4-neighbor ratio
     counts = np.bincount(out_labels.ravel(), minlength=n_segs)
